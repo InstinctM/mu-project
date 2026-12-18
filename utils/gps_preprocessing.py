@@ -1,0 +1,332 @@
+"""GPS/NMEA parsing, coordinate projection, outlier cleaning, and IMU time-alignment."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+import numpy as np
+import pandas as pd
+
+WGS84_A = 6378137.0
+WGS84_F = 1.0 / 298.257223563
+WGS84_E2 = WGS84_F * (2.0 - WGS84_F)
+KNOTS_TO_MPS = 0.5144444444444445
+
+
+def _nmea_checksum_valid(sentence: str) -> bool:
+    """Validate NMEA-0183 XOR checksum if '*' is present."""
+    s = sentence.strip()
+    if not s.startswith("$"):
+        return False
+    if "*" not in s:
+        return True
+    body, _, tail = s[1:].partition("*")
+    if len(tail) < 2:
+        return False
+    try:
+        expected = int(tail[:2], 16)
+    except ValueError:
+        return False
+    calc = 0
+    for ch in body:
+        calc ^= ord(ch)
+    return calc == expected
+
+
+def _nmea_coord_to_deg(value: str, hemi: str) -> float:
+    """Convert NMEA ddmm.mmmm / dddmm.mmmm coordinate to signed decimal degrees."""
+    if not value or not hemi or "." not in value:
+        return np.nan
+    dot_idx = value.index(".")
+    deg_digits = dot_idx - 2
+    if deg_digits <= 0:
+        return np.nan
+    degrees = float(value[:deg_digits])
+    minutes = float(value[deg_digits:])
+    decimal = degrees + minutes / 60.0
+    if hemi in ("S", "W"):
+        decimal = -decimal
+    elif hemi not in ("N", "E"):
+        return np.nan
+    return decimal
+
+
+def parse_nmea_sentences(source) -> pd.DataFrame:
+    """Parse NMEA-0183 GGA and RMC sentences from a file path or iterable of strings.
+
+    Returns a DataFrame sorted by UTC seconds of day (or Unix timestamp when RMC date is available).
+    """
+    if isinstance(source, (str, Path)):
+        lines = Path(source).read_text(encoding="utf-8", errors="ignore").splitlines()
+    else:
+        lines = list(source)
+
+    gga_rows = {}
+    rmc_rows = {}
+
+    for raw in lines:
+        line = raw.strip()
+        if not line.startswith("$") or not _nmea_checksum_valid(line):
+            continue
+        body = line[1:].split("*", 1)[0]
+        parts = body.split(",")
+        talker_type = parts[0][-3:] if len(parts[0]) >= 3 else ""
+
+        if talker_type == "GGA" and len(parts) >= 10:
+            utc_str = parts[1]
+            if not utc_str:
+                continue
+            lat = _nmea_coord_to_deg(parts[2], parts[3])
+            lon = _nmea_coord_to_deg(parts[4], parts[5])
+            fix_q = int(parts[6]) if parts[6].isdigit() else 0
+            sats = int(parts[7]) if parts[7].isdigit() else 0
+            hdop = float(parts[8]) if parts[8] else np.nan
+            alt = float(parts[9]) if parts[9] else np.nan
+            gga_rows[utc_str] = {
+                "utc_str": utc_str,
+                "Latitude (deg)": lat,
+                "Longitude (deg)": lon,
+                "Fix Quality": fix_q,
+                "Satellites": sats,
+                "HDOP": hdop,
+                "Altitude (m)": alt,
+            }
+        elif talker_type == "RMC" and len(parts) >= 10:
+            utc_str = parts[1]
+            if not utc_str:
+                continue
+            status = parts[2]
+            lat = _nmea_coord_to_deg(parts[3], parts[4])
+            lon = _nmea_coord_to_deg(parts[5], parts[6])
+            speed_mps = float(parts[7]) * KNOTS_TO_MPS if parts[7] else np.nan
+            course = float(parts[8]) if parts[8] else np.nan
+            date_str = parts[9]
+            rmc_rows[utc_str] = {
+                "utc_str": utc_str,
+                "Status": status,
+                "Latitude (deg)": lat,
+                "Longitude (deg)": lon,
+                "Speed (m/s)": speed_mps,
+                "Heading (deg)": course,
+                "date_str": date_str,
+            }
+
+    all_keys = sorted(set(gga_rows) | set(rmc_rows))
+    merged = []
+    for key in all_keys:
+        g = gga_rows.get(key, {})
+        r = rmc_rows.get(key, {})
+        hh = int(key[0:2])
+        mm = int(key[2:4])
+        ss = float(key[4:])
+        utc_tod = hh * 3600.0 + mm * 60.0 + ss
+        unix_time = np.nan
+        date_str = r.get("date_str", "")
+        if len(date_str) == 6 and date_str.isdigit():
+            dt = datetime(
+                2000 + int(date_str[4:6]), int(date_str[2:4]), int(date_str[0:2]),
+                hh, mm, int(ss), int(round((ss % 1.0) * 1e6)), tzinfo=timezone.utc,
+            )
+            unix_time = dt.timestamp()
+
+        merged.append({
+            "UTC Time (s)": utc_tod,
+            "Unix Time (s)": unix_time,
+            "Latitude (deg)": g.get("Latitude (deg)", r.get("Latitude (deg)", np.nan)),
+            "Longitude (deg)": g.get("Longitude (deg)", r.get("Longitude (deg)", np.nan)),
+            "Altitude (m)": g.get("Altitude (m)", np.nan),
+            "Speed (m/s)": r.get("Speed (m/s)", np.nan),
+            "Heading (deg)": r.get("Heading (deg)", np.nan),
+            "Fix Quality": g.get("Fix Quality", 1 if r.get("Status") == "A" else 0),
+            "Satellites": g.get("Satellites", np.nan),
+            "HDOP": g.get("HDOP", np.nan),
+            "RMC Status": r.get("Status", ""),
+        })
+
+    df = pd.DataFrame(merged)
+    if not df.empty:
+        sort_col = "Unix Time (s)" if df["Unix Time (s)"].notna().all() else "UTC Time (s)"
+        df = df.sort_values(sort_col).reset_index(drop=True)
+    return df
+
+
+def geodetic_to_ecef(lat_deg, lon_deg, alt_m):
+    """Convert WGS84 geodetic coordinates (deg, deg, m) to ECEF (m)."""
+    lat = np.deg2rad(np.asarray(lat_deg, dtype=float))
+    lon = np.deg2rad(np.asarray(lon_deg, dtype=float))
+    alt = np.asarray(alt_m, dtype=float)
+    sin_lat, cos_lat = np.sin(lat), np.cos(lat)
+    sin_lon, cos_lon = np.sin(lon), np.cos(lon)
+    n_rad = WGS84_A / np.sqrt(1.0 - WGS84_E2 * sin_lat ** 2)
+    x = (n_rad + alt) * cos_lat * cos_lon
+    y = (n_rad + alt) * cos_lat * sin_lon
+    z = (n_rad * (1.0 - WGS84_E2) + alt) * sin_lat
+    return np.column_stack([x, y, z])
+
+
+def geodetic_to_enu(lat_deg, lon_deg, alt_m, ref_lat_deg, ref_lon_deg, ref_alt_m=0.0):
+    """Project WGS84 geodetic coordinates into a local East-North-Up (m) frame."""
+    ecef = geodetic_to_ecef(lat_deg, lon_deg, alt_m)
+    ref_ecef = geodetic_to_ecef(ref_lat_deg, ref_lon_deg, ref_alt_m)[0]
+    diff = ecef - ref_ecef
+
+    lat0 = np.deg2rad(float(ref_lat_deg))
+    lon0 = np.deg2rad(float(ref_lon_deg))
+    slat, clat = np.sin(lat0), np.cos(lat0)
+    slon, clon = np.sin(lon0), np.cos(lon0)
+
+    rot = np.array([
+        [-slon, clon, 0.0],
+        [-slat * clon, -slat * slon, clat],
+        [clat * clon, clat * slon, slat],
+    ])
+    return diff @ rot.T
+
+
+def clean_gps_dataframe(
+    gps_df,
+    time_column,
+    lat_col="Latitude (deg)",
+    lon_col="Longitude (deg)",
+    alt_col="Altitude (m)",
+    max_hdop=5.0,
+    min_satellites=4,
+    max_speed_mps=60.0,
+):
+    """Flag invalid fixes, HDOP/satellite failures, non-increasing times, and position jumps."""
+    out = gps_df.copy()
+    t = pd.to_numeric(out[time_column], errors="coerce").to_numpy(float)
+    lat = pd.to_numeric(out[lat_col], errors="coerce").to_numpy(float)
+    lon = pd.to_numeric(out[lon_col], errors="coerce").to_numpy(float)
+    alt = pd.to_numeric(out[alt_col], errors="coerce").to_numpy(float) if alt_col in out.columns else np.zeros_like(lat)
+
+    valid = np.isfinite(t) & np.isfinite(lat) & np.isfinite(lon) & (np.abs(lat) <= 90.0) & (np.abs(lon) <= 180.0)
+    if "Fix Quality" in out.columns:
+        valid &= pd.to_numeric(out["Fix Quality"], errors="coerce").to_numpy(float) > 0
+    if "HDOP" in out.columns:
+        hdop = pd.to_numeric(out["HDOP"], errors="coerce").to_numpy(float)
+        valid &= ~np.isfinite(hdop) | (hdop <= max_hdop)
+    if "Satellites" in out.columns:
+        sats = pd.to_numeric(out["Satellites"], errors="coerce").to_numpy(float)
+        valid &= ~np.isfinite(sats) | (sats >= min_satellites)
+
+    # Check implied horizontal speed for gross coordinate jumps
+    if np.any(valid):
+        first_valid = int(np.flatnonzero(valid)[0])
+        enu = geodetic_to_enu(
+            np.where(valid, lat, lat[first_valid]),
+            np.where(valid, lon, lon[first_valid]),
+            np.where(np.isfinite(alt), alt, 0.0),
+            lat[first_valid],
+            lon[first_valid],
+            alt[first_valid] if np.isfinite(alt[first_valid]) else 0.0,
+        )
+        out["East (m)"] = np.where(valid, enu[:, 0], np.nan)
+        out["North (m)"] = np.where(valid, enu[:, 1], np.nan)
+        out["Up (m)"] = np.where(valid & np.isfinite(alt), enu[:, 2], np.nan)
+
+        prev_idx = first_valid
+        for k in range(first_valid + 1, len(out)):
+            if not valid[k]:
+                continue
+            dt = t[k] - t[prev_idx]
+            if dt <= 0:
+                valid[k] = False
+                continue
+            dist = np.hypot(enu[k, 0] - enu[prev_idx, 0], enu[k, 1] - enu[prev_idx, 1])
+            if dist / dt > max_speed_mps:
+                valid[k] = False
+            else:
+                prev_idx = k
+
+    out["GPS Valid"] = valid
+    return out
+
+
+def derive_gps_kinematics(
+    gps_df,
+    time_column,
+    speed_col="Speed (m/s)",
+    heading_col="Heading (deg)",
+):
+    """Compute GPS horizontal speed, longitudinal accel, yaw rate, and centripetal accel."""
+    out = gps_df.copy()
+    t = pd.to_numeric(out[time_column], errors="coerce").to_numpy(float)
+    valid = out["GPS Valid"].to_numpy(bool) if "GPS Valid" in out.columns else np.isfinite(t)
+
+    if speed_col in out.columns and out[speed_col].notna().any():
+        speed = pd.to_numeric(out[speed_col], errors="coerce").to_numpy(float)
+    elif "East (m)" in out.columns and "North (m)" in out.columns:
+        east = pd.to_numeric(out["East (m)"], errors="coerce").to_numpy(float)
+        north = pd.to_numeric(out["North (m)"], errors="coerce").to_numpy(float)
+        valid_pos = valid & np.isfinite(east) & np.isfinite(north)
+        speed = np.full_like(t, np.nan)
+        if valid_pos.sum() >= 2:
+            ve = np.gradient(east[valid_pos], t[valid_pos])
+            vn = np.gradient(north[valid_pos], t[valid_pos])
+            speed[valid_pos] = np.hypot(ve, vn)
+    else:
+        raise KeyError("Provide Speed column or East/North ENU columns to derive GPS kinematics.")
+
+    speed = np.where(valid, speed, np.nan)
+    out["GPS Speed (m/s)"] = speed
+    valid_spd = valid & np.isfinite(speed)
+    gps_acc = np.full_like(t, np.nan)
+    if valid_spd.sum() >= 2:
+        gps_acc[valid_spd] = np.gradient(speed[valid_spd], t[valid_spd])
+    out["GPS Longitudinal Acc (m/s^2)"] = gps_acc
+
+    if heading_col in out.columns and out[heading_col].notna().any():
+        heading_rad = np.deg2rad(pd.to_numeric(out[heading_col], errors="coerce").to_numpy(float))
+        valid_h = valid & np.isfinite(heading_rad)
+        unwrapped = np.full_like(heading_rad, np.nan)
+        if np.any(valid_h):
+            unwrapped[valid_h] = np.unwrap(heading_rad[valid_h])
+            yaw_rate_rad = np.full_like(heading_rad, np.nan)
+            yaw_rate_rad[valid_h] = np.gradient(unwrapped[valid_h], t[valid_h])
+            out["GPS Yaw Rate (deg/s)"] = np.rad2deg(yaw_rate_rad)
+            out["GPS Centripetal Acc (m/s^2)"] = speed * yaw_rate_rad
+    return out
+
+
+def align_gps_to_imu_timeline(
+    gps_df,
+    gps_time_column,
+    imu_timestamps,
+    columns,
+    max_gap_seconds=1.0,
+):
+    """Interpolate valid GPS signals onto IMU timestamps, marking outages beyond max_gap_seconds."""
+    imu_t = np.asarray(imu_timestamps, dtype=float)
+    gps_t = pd.to_numeric(gps_df[gps_time_column], errors="coerce").to_numpy(float)
+    valid_base = np.isfinite(gps_t)
+    if "GPS Valid" in gps_df.columns:
+        valid_base &= gps_df["GPS Valid"].to_numpy(bool)
+
+    aligned = pd.DataFrame({"Continuous GPS Time (s)": imu_t})
+    valid_t = gps_t[valid_base]
+    if valid_t.size == 0:
+        aligned["GPS Available"] = False
+        for col in columns:
+            aligned[col] = np.nan
+        return aligned
+
+    # Distance to nearest valid GPS timestamp determines outage mask
+    idx_right = np.searchsorted(valid_t, imu_t)
+    dist_left = np.where(idx_right > 0, np.abs(imu_t - valid_t[np.clip(idx_right - 1, 0, valid_t.size - 1)]), np.inf)
+    dist_right = np.where(idx_right < valid_t.size, np.abs(valid_t[np.clip(idx_right, 0, valid_t.size - 1)] - imu_t), np.inf)
+    nearest_gap = np.minimum(dist_left, dist_right)
+    in_coverage = (imu_t >= valid_t[0]) & (imu_t <= valid_t[-1]) & (nearest_gap <= max_gap_seconds)
+    aligned["GPS Available"] = in_coverage
+
+    for col in columns:
+        vals = pd.to_numeric(gps_df[col], errors="coerce").to_numpy(float)
+        mask = valid_base & np.isfinite(vals)
+        if mask.sum() < 2:
+            aligned[col] = np.nan
+            continue
+        interp = np.interp(imu_t, gps_t[mask], vals[mask])
+        interp[~in_coverage] = np.nan
+        aligned[col] = interp
+
+    return aligned
