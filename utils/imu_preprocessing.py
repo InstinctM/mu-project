@@ -117,28 +117,60 @@ def estimate_attitude_complementary(acc_x, acc_y, acc_z, gyro_x_dps, gyro_y_dps,
 
     return roll, pitch
 
-def apply_bias_and_gravity_compensation(dataframe, timestamps, acc_columns, gyro_columns, gyro_bias=None, accel_bias=None, accel_model="FLU", gyro_signs=(1.0, -1.0, -1.0), alpha=0.0005, time_constant_s=20.0, accel_gate_mps2=0.20, init_slice=None):
+def apply_bias_and_gravity_compensation(
+    dataframe,
+    timestamps,
+    acc_columns,
+    gyro_columns,
+    gyro_bias=None,
+    accel_bias=None,
+    accel_model="FLU",
+    gyro_signs=(1.0, -1.0, -1.0),
+    alpha=0.0005,
+    time_constant_s=20.0,
+    accel_gate_mps2=0.20,
+    init_slice=None,
+    linear_acc_columns=("Acc X Linear (m/s^2)", "Acc Y Linear (m/s^2)", "Acc Z Linear (m/s^2)"),
+    bias_corrected_acc_columns=None,
+    bias_corrected_gyro_columns=None,
+):
     """
     Subtract sensor biases, estimate roll/pitch, and remove gravity projection.
     """
+    if len(acc_columns) != 3 or len(gyro_columns) != 3:
+        raise ValueError("acc_columns and gyro_columns must each contain 3 axis columns (X, Y, Z).")
+    if len(linear_acc_columns) != 3:
+        raise ValueError("linear_acc_columns must contain 3 axis column names (X, Y, Z).")
+
     work_df = dataframe.copy()
     gyro_bias = gyro_bias or {c: 0.0 for c in gyro_columns}
     accel_bias = accel_bias or {c: 0.0 for c in acc_columns}
 
-    for col in acc_columns:
-        short = col.replace(" (m/s^2)", "")
-        work_df[f"{short} Bias-Corrected (m/s^2)"] = pd.to_numeric(work_df[col], errors="coerce") - accel_bias.get(col, 0.0)
-    for col in gyro_columns:
-        short = col.replace(" (deg/s)", "")
-        work_df[f"{short} Bias-Corrected (deg/s)"] = pd.to_numeric(work_df[col], errors="coerce") - gyro_bias.get(col, 0.0)
+    acc_bc_cols = (
+        list(bias_corrected_acc_columns)
+        if bias_corrected_acc_columns is not None
+        else [f"{c.replace(' (m/s^2)', '')} Bias-Corrected (m/s^2)" for c in acc_columns]
+    )
+    gyro_bc_cols = (
+        list(bias_corrected_gyro_columns)
+        if bias_corrected_gyro_columns is not None
+        else [f"{c.replace(' (deg/s)', '')} Bias-Corrected (deg/s)" for c in gyro_columns]
+    )
+    if len(acc_bc_cols) != 3 or len(gyro_bc_cols) != 3:
+        raise ValueError("bias_corrected_acc_columns and bias_corrected_gyro_columns must each contain 3 column names.")
+
+    for col, bc_col in zip(acc_columns, acc_bc_cols):
+        work_df[bc_col] = pd.to_numeric(work_df[col], errors="coerce") - accel_bias.get(col, 0.0)
+    for col, bc_col in zip(gyro_columns, gyro_bc_cols):
+        work_df[bc_col] = pd.to_numeric(work_df[col], errors="coerce") - gyro_bias.get(col, 0.0)
 
     roll_rad, pitch_rad = estimate_attitude_complementary(
-        acc_x=work_df["Acc X Bias-Corrected (m/s^2)"],
-        acc_y=work_df["Acc Y Bias-Corrected (m/s^2)"],
-        acc_z=work_df["Acc Z Bias-Corrected (m/s^2)"],
-        gyro_x_dps=work_df["Ang Rate X Bias-Corrected (deg/s)"],
-        gyro_y_dps=work_df["Ang Rate Y Bias-Corrected (deg/s)"],
-        gyro_z_dps=work_df["Ang Rate Z Bias-Corrected (deg/s)"],
+        acc_x=work_df[acc_bc_cols[0]],
+        acc_y=work_df[acc_bc_cols[1]],
+        acc_z=work_df[acc_bc_cols[2]],
+        gyro_x_dps=work_df[gyro_bc_cols[0]],
+        gyro_y_dps=work_df[gyro_bc_cols[1]],
+        gyro_z_dps=work_df[gyro_bc_cols[2]],
         timestamps=timestamps,
         alpha=alpha,
         accel_gate_mps2=accel_gate_mps2,
@@ -151,10 +183,12 @@ def apply_bias_and_gravity_compensation(dataframe, timestamps, acc_columns, gyro
     gx_proj, gy_proj, gz_proj = gravity_projection_body(roll_rad, pitch_rad, accel_model=accel_model)
     work_df["Estimated Roll (deg)"] = np.rad2deg(roll_rad)
     work_df["Estimated Pitch (deg)"] = np.rad2deg(pitch_rad)
-    work_df["Acc X Linear (m/s^2)"] = work_df["Acc X Bias-Corrected (m/s^2)"].to_numpy(float) - gx_proj
-    work_df["Acc Y Linear (m/s^2)"] = work_df["Acc Y Bias-Corrected (m/s^2)"].to_numpy(float) - gy_proj
-    work_df["Acc Z Linear (m/s^2)"] = work_df["Acc Z Bias-Corrected (m/s^2)"].to_numpy(float) - gz_proj
-    work_df["Linear Acc Horizontal Mag (m/s^2)"] = np.hypot(work_df["Acc X Linear (m/s^2)"], work_df["Acc Y Linear (m/s^2)"])
+    work_df[linear_acc_columns[0]] = work_df[acc_bc_cols[0]].to_numpy(float) - gx_proj
+    work_df[linear_acc_columns[1]] = work_df[acc_bc_cols[1]].to_numpy(float) - gy_proj
+    work_df[linear_acc_columns[2]] = work_df[acc_bc_cols[2]].to_numpy(float) - gz_proj
+    work_df["Linear Acc Horizontal Mag (m/s^2)"] = np.hypot(
+        work_df[linear_acc_columns[0]], work_df[linear_acc_columns[1]]
+    )
     return work_df
 
 def scalar_kalman_filter(measurements, timestamps, process_noise_intensity, measurement_variance, initial_estimate=None, initial_variance=None):
@@ -326,14 +360,37 @@ def calculate_signal_derivative(signal, timestamps, method="savgol", window_seco
     deriv[~valid] = np.nan
     return deriv
 
-def preprocess_imu_dataframe(dataframe, timestamps, acc_columns, gyro_columns, measurement_variance_by_channel,
-    process_noise_intensity_by_channel=None, gyro_bias=None, accel_bias=None, accel_model="FLU", 
-    gyro_signs=(1.0, -1.0, -1.0), time_constant_s=20.0, accel_gate_mps2=0.20, butter_cutoff_hz=5.0,
-    butter_order=4, savgol_window_seconds=0.21, savgol_polyorder=3, init_slice=None):
-
+def preprocess_imu_dataframe(
+    dataframe,
+    timestamps,
+    acc_columns,
+    gyro_columns,
+    measurement_variance_by_channel,
+    process_noise_intensity_by_channel=None,
+    gyro_bias=None,
+    accel_bias=None,
+    accel_model="FLU",
+    gyro_signs=(1.0, -1.0, -1.0),
+    time_constant_s=20.0,
+    accel_gate_mps2=0.20,
+    butter_cutoff_hz=5.0,
+    butter_order=4,
+    savgol_window_seconds=0.21,
+    savgol_polyorder=3,
+    init_slice=None,
+    linear_acc_columns=("Acc X Linear (m/s^2)", "Acc Y Linear (m/s^2)", "Acc Z Linear (m/s^2)"),
+    bias_corrected_acc_columns=None,
+    bias_corrected_gyro_columns=None,
+):
     """
     End-to-end reusable IMU preprocessing pipeline for ML and downstream fusion.
     """
+    gyro_bc_cols = (
+        list(bias_corrected_gyro_columns)
+        if bias_corrected_gyro_columns is not None
+        else [f"{c.replace(' (deg/s)', '')} Bias-Corrected (deg/s)" for c in gyro_columns]
+    )
+
     work_df = apply_bias_and_gravity_compensation(
         dataframe=dataframe,
         timestamps=timestamps,
@@ -346,32 +403,36 @@ def preprocess_imu_dataframe(dataframe, timestamps, acc_columns, gyro_columns, m
         time_constant_s=time_constant_s,
         accel_gate_mps2=accel_gate_mps2,
         init_slice=init_slice,
+        linear_acc_columns=linear_acc_columns,
+        bias_corrected_acc_columns=bias_corrected_acc_columns,
+        bias_corrected_gyro_columns=gyro_bc_cols,
     )
 
-    compensated_channels = [
-        "Acc X Linear (m/s^2)",
-        "Acc Y Linear (m/s^2)",
-        "Acc Z Linear (m/s^2)",
-        "Ang Rate X Bias-Corrected (deg/s)",
-        "Ang Rate Y Bias-Corrected (deg/s)",
-        "Ang Rate Z Bias-Corrected (deg/s)",
-    ]
+    compensated_channels = [*linear_acc_columns, *gyro_bc_cols]
     variance_map = {
-        "Acc X Linear (m/s^2)": measurement_variance_by_channel[acc_columns[0]],
-        "Acc Y Linear (m/s^2)": measurement_variance_by_channel[acc_columns[1]],
-        "Acc Z Linear (m/s^2)": measurement_variance_by_channel[acc_columns[2]],
-        "Ang Rate X Bias-Corrected (deg/s)": measurement_variance_by_channel[gyro_columns[0]],
-        "Ang Rate Y Bias-Corrected (deg/s)": measurement_variance_by_channel[gyro_columns[1]],
-        "Ang Rate Z Bias-Corrected (deg/s)": measurement_variance_by_channel[gyro_columns[2]],
+        **{lin_col: measurement_variance_by_channel[acc_col] for lin_col, acc_col in zip(linear_acc_columns, acc_columns)},
+        **{bc_col: measurement_variance_by_channel[gyro_col] for bc_col, gyro_col in zip(gyro_bc_cols, gyro_columns)},
     }
-    q_map = process_noise_intensity_by_channel or {
-        "Acc X Linear (m/s^2)": 5.0,
-        "Acc Y Linear (m/s^2)": 5.0,
-        "Acc Z Linear (m/s^2)": 5.0,
-        "Ang Rate X Bias-Corrected (deg/s)": 50.0,
-        "Ang Rate Y Bias-Corrected (deg/s)": 50.0,
-        "Ang Rate Z Bias-Corrected (deg/s)": 50.0,
-    }
+    if process_noise_intensity_by_channel is None:
+        q_map = {
+            **{c: 5.0 for c in linear_acc_columns},
+            **{c: 50.0 for c in gyro_bc_cols},
+        }
+    else:
+        q_map = {
+            **{
+                lin_col: process_noise_intensity_by_channel.get(
+                    lin_col, process_noise_intensity_by_channel.get(acc_col, 5.0)
+                )
+                for lin_col, acc_col in zip(linear_acc_columns, acc_columns)
+            },
+            **{
+                bc_col: process_noise_intensity_by_channel.get(
+                    bc_col, process_noise_intensity_by_channel.get(gyro_col, 50.0)
+                )
+                for bc_col, gyro_col in zip(gyro_bc_cols, gyro_columns)
+            },
+        }
 
     cleaned_df = apply_filters_to_imu(
         dataframe=work_df,
@@ -385,21 +446,21 @@ def preprocess_imu_dataframe(dataframe, timestamps, acc_columns, gyro_columns, m
 
     for suffix in ["LPF", "Kalman"]:
         cleaned_df[f"Jerk X {suffix} (m/s^3)"] = calculate_signal_derivative(
-            cleaned_df[f"Acc X Linear (m/s^2) {suffix}"],
+            cleaned_df[f"{linear_acc_columns[0]} {suffix}"],
             timestamps,
             method="savgol",
             window_seconds=savgol_window_seconds,
             polyorder=savgol_polyorder,
         )
         cleaned_df[f"Jerk Y {suffix} (m/s^3)"] = calculate_signal_derivative(
-            cleaned_df[f"Acc Y Linear (m/s^2) {suffix}"],
+            cleaned_df[f"{linear_acc_columns[1]} {suffix}"],
             timestamps,
             method="savgol",
             window_seconds=savgol_window_seconds,
             polyorder=savgol_polyorder,
         )
         cleaned_df[f"Yaw Ang Acc {suffix} (deg/s^2)"] = calculate_signal_derivative(
-            cleaned_df[f"Ang Rate Z Bias-Corrected (deg/s) {suffix}"],
+            cleaned_df[f"{gyro_bc_cols[2]} {suffix}"],
             timestamps,
             method="savgol",
             window_seconds=savgol_window_seconds,

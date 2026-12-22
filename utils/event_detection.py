@@ -117,7 +117,14 @@ def detect_events_hysteresis(
     return pd.DataFrame(events, columns=event_columns)
 
 
-def enrich_events_with_context(events_df, cleaned_dataframe, event_label):
+def enrich_events_with_context(
+    events_df,
+    cleaned_dataframe,
+    event_label,
+    acc_z_col="Acc Z Linear (m/s^2)",
+    jerk_x_col="Jerk X LPF (m/s^3)",
+    yaw_rate_col="Ang Rate Z Bias-Corrected (deg/s) LPF",
+):
     """Attach synchronized jerk, yaw rate, and vertical shock context to detected events."""
     if events_df.empty:
         out = events_df.copy()
@@ -127,9 +134,9 @@ def enrich_events_with_context(events_df, cleaned_dataframe, event_label):
         out["max_abs_acc_z_linear"] = pd.Series(dtype=float)
         return out
 
-    az_lin = np.abs(cleaned_dataframe["Acc Z Linear (m/s^2)"].to_numpy(dtype=float))
-    jx = np.abs(cleaned_dataframe["Jerk X LPF (m/s^3)"].to_numpy(dtype=float))
-    yaw = np.abs(cleaned_dataframe["Ang Rate Z Bias-Corrected (deg/s) LPF"].to_numpy(dtype=float))
+    az_lin = np.abs(cleaned_dataframe[acc_z_col].to_numpy(dtype=float))
+    jx = np.abs(cleaned_dataframe[jerk_x_col].to_numpy(dtype=float))
+    yaw = np.abs(cleaned_dataframe[yaw_rate_col].to_numpy(dtype=float))
 
     rows = []
     for _, ev in events_df.iterrows():
@@ -144,7 +151,14 @@ def enrich_events_with_context(events_df, cleaned_dataframe, event_label):
     return pd.DataFrame(rows)
 
 
-def detect_driving_events(cleaned_dataframe, timestamps, event_specs=None):
+def detect_driving_events(
+    cleaned_dataframe,
+    timestamps,
+    event_specs=None,
+    acc_z_col="Acc Z Linear (m/s^2)",
+    jerk_x_col="Jerk X LPF (m/s^3)",
+    yaw_rate_col="Ang Rate Z Bias-Corrected (deg/s) LPF",
+):
     """Run multi-axis driving event detection and return a unified enriched DataFrame."""
     specs = DEFAULT_EVENT_SPECS if event_specs is None else event_specs
     frames = []
@@ -155,7 +169,14 @@ def detect_driving_events(cleaned_dataframe, timestamps, event_specs=None):
         ev_df = detect_events_hysteresis(
             sig, timestamps, enter_t, exit_t, direction, min_dur, max_gap, sign_lock
         )
-        enriched = enrich_events_with_context(ev_df, cleaned_dataframe, label)
+        enriched = enrich_events_with_context(
+            ev_df,
+            cleaned_dataframe,
+            label,
+            acc_z_col=acc_z_col,
+            jerk_x_col=jerk_x_col,
+            yaw_rate_col=yaw_rate_col,
+        )
         if not enriched.empty:
             frames.append(enriched)
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()

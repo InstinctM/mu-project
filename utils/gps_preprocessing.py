@@ -189,6 +189,10 @@ def clean_gps_dataframe(
     lat_col="Latitude (deg)",
     lon_col="Longitude (deg)",
     alt_col="Altitude (m)",
+    fix_quality_col="Fix Quality",
+    min_fix_quality=1,
+    hdop_col="HDOP",
+    satellites_col="Satellites",
     max_hdop=5.0,
     min_satellites=4,
     max_speed_mps=60.0,
@@ -201,13 +205,13 @@ def clean_gps_dataframe(
     alt = pd.to_numeric(out[alt_col], errors="coerce").to_numpy(float) if alt_col in out.columns else np.zeros_like(lat)
 
     valid = np.isfinite(t) & np.isfinite(lat) & np.isfinite(lon) & (np.abs(lat) <= 90.0) & (np.abs(lon) <= 180.0)
-    if "Fix Quality" in out.columns:
-        valid &= pd.to_numeric(out["Fix Quality"], errors="coerce").to_numpy(float) > 0
-    if "HDOP" in out.columns:
-        hdop = pd.to_numeric(out["HDOP"], errors="coerce").to_numpy(float)
+    if fix_quality_col and fix_quality_col in out.columns:
+        valid &= pd.to_numeric(out[fix_quality_col], errors="coerce").to_numpy(float) >= min_fix_quality
+    if hdop_col and hdop_col in out.columns:
+        hdop = pd.to_numeric(out[hdop_col], errors="coerce").to_numpy(float)
         valid &= ~np.isfinite(hdop) | (hdop <= max_hdop)
-    if "Satellites" in out.columns:
-        sats = pd.to_numeric(out["Satellites"], errors="coerce").to_numpy(float)
+    if satellites_col and satellites_col in out.columns:
+        sats = pd.to_numeric(out[satellites_col], errors="coerce").to_numpy(float)
         valid &= ~np.isfinite(sats) | (sats >= min_satellites)
 
     # Check implied horizontal speed for gross coordinate jumps
@@ -248,17 +252,20 @@ def derive_gps_kinematics(
     time_column,
     speed_col="Speed (m/s)",
     heading_col="Heading (deg)",
+    east_col="East (m)",
+    north_col="North (m)",
+    valid_col="GPS Valid",
 ):
     """Compute GPS horizontal speed, longitudinal accel, yaw rate, and centripetal accel."""
     out = gps_df.copy()
     t = pd.to_numeric(out[time_column], errors="coerce").to_numpy(float)
-    valid = out["GPS Valid"].to_numpy(bool) if "GPS Valid" in out.columns else np.isfinite(t)
+    valid = out[valid_col].to_numpy(bool) if (valid_col and valid_col in out.columns) else np.isfinite(t)
 
-    if speed_col in out.columns and out[speed_col].notna().any():
+    if speed_col and speed_col in out.columns and out[speed_col].notna().any():
         speed = pd.to_numeric(out[speed_col], errors="coerce").to_numpy(float)
-    elif "East (m)" in out.columns and "North (m)" in out.columns:
-        east = pd.to_numeric(out["East (m)"], errors="coerce").to_numpy(float)
-        north = pd.to_numeric(out["North (m)"], errors="coerce").to_numpy(float)
+    elif east_col in out.columns and north_col in out.columns:
+        east = pd.to_numeric(out[east_col], errors="coerce").to_numpy(float)
+        north = pd.to_numeric(out[north_col], errors="coerce").to_numpy(float)
         valid_pos = valid & np.isfinite(east) & np.isfinite(north)
         speed = np.full_like(t, np.nan)
         if valid_pos.sum() >= 2:
@@ -295,15 +302,17 @@ def align_gps_to_imu_timeline(
     imu_timestamps,
     columns,
     max_gap_seconds=1.0,
+    output_time_column="Continuous GPS Time (s)",
+    valid_col="GPS Valid",
 ):
     """Interpolate valid GPS signals onto IMU timestamps, marking outages beyond max_gap_seconds."""
     imu_t = np.asarray(imu_timestamps, dtype=float)
     gps_t = pd.to_numeric(gps_df[gps_time_column], errors="coerce").to_numpy(float)
     valid_base = np.isfinite(gps_t)
-    if "GPS Valid" in gps_df.columns:
-        valid_base &= gps_df["GPS Valid"].to_numpy(bool)
+    if valid_col and valid_col in gps_df.columns:
+        valid_base &= gps_df[valid_col].to_numpy(bool)
 
-    aligned = pd.DataFrame({"Continuous GPS Time (s)": imu_t})
+    aligned = pd.DataFrame({output_time_column: imu_t})
     valid_t = gps_t[valid_base]
     if valid_t.size == 0:
         aligned["GPS Available"] = False

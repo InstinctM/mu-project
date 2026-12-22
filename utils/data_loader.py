@@ -19,7 +19,10 @@ DEFAULT_IMU_COLUMNS = [
     "Ang Rate Z (deg/s)",
 ]
 
-def build_continuous_gps_time(dataframe, time_column="GPS TOW (s)", week_column="GPS Week"):
+DEFAULT_TIME_COLUMN = "GPS TOW (s)"
+DEFAULT_WEEK_COLUMN = "GPS Week"
+
+def build_continuous_gps_time(dataframe, time_column=DEFAULT_TIME_COLUMN, week_column=DEFAULT_WEEK_COLUMN):
     """
     Build a continuous time array (seconds) handling GPS Week rollovers.
     """
@@ -31,7 +34,7 @@ def build_continuous_gps_time(dataframe, time_column="GPS TOW (s)", week_column=
             return (weeks - base_week) * GPS_WEEK_SECONDS + tow
     return tow
 
-def load_imu_csv(path, time_column="GPS TOW (s)", week_column="GPS Week", imu_columns=None, continuous_time_column="Continuous GPS Time (s)"):
+def load_imu_csv(path, time_column=DEFAULT_TIME_COLUMN, week_column=DEFAULT_WEEK_COLUMN, imu_columns=None, continuous_time_column="Continuous GPS Time (s)"):
     """
     Load an IMU CSV file, validate schema, and construct a continuous GPS time axis.
     """
@@ -56,22 +59,16 @@ def load_imu_csv(path, time_column="GPS TOW (s)", week_column="GPS Week", imu_co
     dataframe[continuous_time_column] = time_values
     return dataframe, time_values
 
-def load_reference_csv(path, time_column="GPS TOW (s)", week_column="GPS Week", required_columns=None):
+def load_reference_csv(path, time_column=DEFAULT_TIME_COLUMN, week_column=DEFAULT_WEEK_COLUMN, required_columns=None):
     """
     Load an Applanix reference CSV file for development-time validation only.
+    Only used for PPC Dataset.
     """
     csv_path = Path(path)
     if not csv_path.exists():
         raise FileNotFoundError(f"Reference dataset not found: {csv_path.resolve()}")
 
-    req = required_columns or [
-        time_column,
-        "East Velocity (m/s)",
-        "North Velocity (m/s)",
-        "Roll (deg)",
-        "Pitch (deg)",
-        "Heading (deg)",
-    ]
+    req = required_columns or [time_column, "East Velocity (m/s)", "North Velocity (m/s)", "Roll (deg)", "Pitch (deg)", "Heading (deg)"]
     ref_df = pd.read_csv(csv_path)
     ref_df.columns = ref_df.columns.str.strip()
     missing = [c for c in req if c not in ref_df.columns]

@@ -9,13 +9,20 @@ from scipy.signal import savgol_filter
 
 from .imu_preprocessing import zero_phase_butterworth_filter
 
-def find_stationary_intervals(reference_dataframe, reference_timestamps, speed_threshold_mps=0.05, minimum_duration_seconds=10.0):
+def find_stationary_intervals(
+    reference_dataframe,
+    reference_timestamps,
+    speed_threshold_mps=0.05,
+    minimum_duration_seconds=10.0,
+    east_vel_col="East Velocity (m/s)",
+    north_vel_col="North Velocity (m/s)",
+):
     """
     Find contiguous low-horizontal-speed intervals in reference navigation data.
     """
     t = np.asarray(reference_timestamps, dtype=float)
-    ve = pd.to_numeric(reference_dataframe["East Velocity (m/s)"], errors="coerce").to_numpy(float)
-    vn = pd.to_numeric(reference_dataframe["North Velocity (m/s)"], errors="coerce").to_numpy(float)
+    ve = pd.to_numeric(reference_dataframe[east_vel_col], errors="coerce").to_numpy(float)
+    vn = pd.to_numeric(reference_dataframe[north_vel_col], errors="coerce").to_numpy(float)
     if t.ndim != 1 or len(t) != len(reference_dataframe) or not np.all(np.isfinite(t)):
         raise ValueError("Reference timestamps must be finite and match reference rows.")
     if np.any(np.diff(t) <= 0):
@@ -72,15 +79,23 @@ def wrapped_angle_difference_deg(angle_deg, reference_deg):
     difference = np.asarray(angle_deg, dtype=float) - np.asarray(reference_deg, dtype=float)
     return (difference + 180.0) % 360.0 - 180.0
 
-def evaluate_attitude_against_reference(est_roll_deg, est_pitch_deg, ref_df, ref_to_imu_idx, eval_mask=None):
+def evaluate_attitude_against_reference(
+    est_roll_deg,
+    est_pitch_deg,
+    ref_df,
+    ref_to_imu_idx,
+    eval_mask=None,
+    roll_col="Roll (deg)",
+    pitch_col="Pitch (deg)",
+):
     """
     Compute wrapped Roll/Pitch RMSE and bias against Applanix reference attitude.
     """
     est_r = np.asarray(est_roll_deg, dtype=float)[ref_to_imu_idx]
     est_p = np.asarray(est_pitch_deg, dtype=float)[ref_to_imu_idx]
 
-    ref_r = pd.to_numeric(ref_df["Roll (deg)"], errors="coerce").to_numpy(float)
-    ref_p = pd.to_numeric(ref_df["Pitch (deg)"], errors="coerce").to_numpy(float)
+    ref_r = pd.to_numeric(ref_df[roll_col], errors="coerce").to_numpy(float)
+    ref_p = pd.to_numeric(ref_df[pitch_col], errors="coerce").to_numpy(float)
 
     roll_err = wrapped_angle_difference_deg(est_r, ref_r)
     pitch_err = wrapped_angle_difference_deg(est_p, ref_p)
@@ -96,13 +111,21 @@ def evaluate_attitude_against_reference(est_roll_deg, est_pitch_deg, ref_df, ref
         "pitch_rmse_all_deg": float(np.sqrt(np.nanmean(pitch_err ** 2))),
     }
 
-def compute_reference_longitudinal_accel(ref_df, ref_time, savgol_window=9, savgol_polyorder=2):
+def compute_reference_longitudinal_accel(
+    ref_df,
+    ref_time,
+    savgol_window=9,
+    savgol_polyorder=2,
+    east_vel_col="East Velocity (m/s)",
+    north_vel_col="North Velocity (m/s)",
+    heading_col="Heading (deg)",
+):
     """
     Derive low-rate longitudinal acceleration from smoothed reference ENU velocities.
     """
-    ve = pd.to_numeric(ref_df["East Velocity (m/s)"], errors="coerce").to_numpy(float)
-    vn = pd.to_numeric(ref_df["North Velocity (m/s)"], errors="coerce").to_numpy(float)
-    heading_rad = np.deg2rad(pd.to_numeric(ref_df["Heading (deg)"], errors="coerce").to_numpy(float))
+    ve = pd.to_numeric(ref_df[east_vel_col], errors="coerce").to_numpy(float)
+    vn = pd.to_numeric(ref_df[north_vel_col], errors="coerce").to_numpy(float)
+    heading_rad = np.deg2rad(pd.to_numeric(ref_df[heading_col], errors="coerce").to_numpy(float))
     win = min(savgol_window, len(ref_df) if len(ref_df) % 2 == 1 else len(ref_df) - 1)
     if win < 5:
         raise ValueError("Not enough reference samples for smoothed velocity differentiation.")
@@ -112,11 +135,29 @@ def compute_reference_longitudinal_accel(ref_df, ref_time, savgol_window=9, savg
     an = np.gradient(vn_smooth, ref_time)
     return ae * np.sin(heading_rad) + an * np.cos(heading_rad), win
 
-def evaluate_linear_accel_against_reference(acc_x_linear, imu_time, ref_df, ref_time, ref_to_imu_idx, eval_mask=None, compare_cutoff_hz=1.0, plot=True):
+def evaluate_linear_accel_against_reference(
+    acc_x_linear,
+    imu_time,
+    ref_df,
+    ref_time,
+    ref_to_imu_idx,
+    eval_mask=None,
+    compare_cutoff_hz=1.0,
+    plot=True,
+    east_vel_col="East Velocity (m/s)",
+    north_vel_col="North Velocity (m/s)",
+    heading_col="Heading (deg)",
+):
     """
     Compare bandwidth-matched linear Acc X against smoothed reference ENU acceleration.
     """
-    ref_ax_long, win = compute_reference_longitudinal_accel(ref_df, ref_time)
+    ref_ax_long, win = compute_reference_longitudinal_accel(
+        ref_df,
+        ref_time,
+        east_vel_col=east_vel_col,
+        north_vel_col=north_vel_col,
+        heading_col=heading_col,
+    )
     imu_ax_at_ref = zero_phase_butterworth_filter(acc_x_linear, imu_time, cutoff_hz=compare_cutoff_hz, order=4)[ref_to_imu_idx]
 
     mask = np.ones(len(ref_df), dtype=bool) if eval_mask is None else np.asarray(eval_mask, dtype=bool)

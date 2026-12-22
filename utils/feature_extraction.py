@@ -13,6 +13,13 @@ def extract_window_features(
     stride_seconds=1.0,
     speed_column=None,
     gps_yaw_rate_column=None,
+    ax_col="Acc X Linear (m/s^2) LPF",
+    ay_col="Acc Y Linear (m/s^2) LPF",
+    az_col="Acc Z Linear (m/s^2)",
+    jx_col="Jerk X LPF (m/s^3)",
+    jy_col="Jerk Y LPF (m/s^3)",
+    yaw_col="Ang Rate Z Bias-Corrected (deg/s) LPF",
+    yaw_acc_col="Yaw Ang Acc LPF (deg/s^2)",
 ):
     """Extract fixed-time sliding-window statistical & kinematic features for ML pipelines."""
     t = np.asarray(time_values, dtype=float)
@@ -20,13 +27,13 @@ def extract_window_features(
     win_len = max(2, int(round(window_seconds / median_dt)))
     step = max(1, int(round(stride_seconds / median_dt)))
 
-    ax = dataframe["Acc X Linear (m/s^2) LPF"].to_numpy(dtype=float)
-    ay = dataframe["Acc Y Linear (m/s^2) LPF"].to_numpy(dtype=float)
-    az = dataframe["Acc Z Linear (m/s^2)"].to_numpy(dtype=float)
-    jx = dataframe["Jerk X LPF (m/s^3)"].to_numpy(dtype=float)
-    jy = dataframe["Jerk Y LPF (m/s^3)"].to_numpy(dtype=float)
-    yaw = dataframe["Ang Rate Z Bias-Corrected (deg/s) LPF"].to_numpy(dtype=float)
-    yaw_acc = dataframe["Yaw Ang Acc LPF (deg/s^2)"].to_numpy(dtype=float)
+    ax = dataframe[ax_col].to_numpy(dtype=float)
+    ay = dataframe[ay_col].to_numpy(dtype=float)
+    az = dataframe[az_col].to_numpy(dtype=float)
+    jx = dataframe[jx_col].to_numpy(dtype=float)
+    jy = dataframe[jy_col].to_numpy(dtype=float)
+    yaw = dataframe[yaw_col].to_numpy(dtype=float)
+    yaw_acc = dataframe[yaw_acc_col].to_numpy(dtype=float)
 
     speed = pd.to_numeric(dataframe[speed_column], errors="coerce").to_numpy(float) if (speed_column and speed_column in dataframe.columns) else None
     gps_yaw = pd.to_numeric(dataframe[gps_yaw_rate_column], errors="coerce").to_numpy(float) if (gps_yaw_rate_column and gps_yaw_rate_column in dataframe.columns) else None
@@ -100,6 +107,7 @@ def build_ml_dataset(
     stride_seconds=1.0,
     time_column="Continuous GPS Time (s)",
     min_overlap_seconds=0.10,
+    **feature_kwargs,
 ):
     """Assemble a multi-trip ML feature table preserving run_id for grouped CV splits.
 
@@ -111,7 +119,11 @@ def build_ml_dataset(
     for run_id, cleaned_df, events_df in runs:
         t = cleaned_df[time_column].to_numpy(dtype=float)
         feats = extract_window_features(
-            cleaned_df, t, window_seconds=window_seconds, stride_seconds=stride_seconds
+            cleaned_df,
+            t,
+            window_seconds=window_seconds,
+            stride_seconds=stride_seconds,
+            **feature_kwargs,
         )
         feats = label_windows_from_events(feats, events_df, min_overlap_seconds=min_overlap_seconds)
         feats.insert(0, "run_id", run_id)
