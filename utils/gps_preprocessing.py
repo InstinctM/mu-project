@@ -12,9 +12,11 @@ WGS84_F = 1.0 / 298.257223563
 WGS84_E2 = WGS84_F * (2.0 - WGS84_F)
 KNOTS_TO_MPS = 0.5144444444444445
 
-
 def _nmea_checksum_valid(sentence: str) -> bool:
-    """Validate NMEA-0183 XOR checksum if '*' is present."""
+    """
+    Validate NMEA-0183 XOR checksum if '*' is present.
+    Perform XOR operation on every digit and compare against digits after * in demical.
+    """
     s = sentence.strip()
     if not s.startswith("$"):
         return False
@@ -32,12 +34,14 @@ def _nmea_checksum_valid(sentence: str) -> bool:
         calc ^= ord(ch)
     return calc == expected
 
-
 def _nmea_coord_to_deg(value: str, hemi: str) -> float:
-    """Convert NMEA ddmm.mmmm / dddmm.mmmm coordinate to signed decimal degrees."""
+    """
+    Convert NMEA ddmm.mmmm / dddmm.mmmm coordinate to signed decimal degrees.
+    """
     if not value or not hemi or "." not in value:
         return np.nan
     dot_idx = value.index(".")
+    # Degrees are represented by the first 2 or 3 digits (i.e. 2 digits before the .)
     deg_digits = dot_idx - 2
     if deg_digits <= 0:
         return np.nan
@@ -50,10 +54,10 @@ def _nmea_coord_to_deg(value: str, hemi: str) -> float:
         return np.nan
     return decimal
 
-
 def parse_nmea_sentences(source) -> pd.DataFrame:
-    """Parse NMEA-0183 GGA and RMC sentences from a file path or iterable of strings.
-
+    """
+    Parse NMEA-0183 GGA and RMC sentences from a file path or iterable of strings.
+    e.g. $GPGGA,172814.0,3723.46587704,N,12202.26957864,W,2,6,1.2,18.893,M,-25.669,M,2.0 0031*4F
     Returns a DataFrame sorted by UTC seconds of day (or Unix timestamp when RMC date is available).
     """
     if isinstance(source, (str, Path)):
@@ -66,6 +70,7 @@ def parse_nmea_sentences(source) -> pd.DataFrame:
 
     for raw in lines:
         line = raw.strip()
+        # Ignore corrupted NMEA sentences
         if not line.startswith("$") or not _nmea_checksum_valid(line):
             continue
         body = line[1:].split("*", 1)[0]
@@ -149,9 +154,10 @@ def parse_nmea_sentences(source) -> pd.DataFrame:
         df = df.sort_values(sort_col).reset_index(drop=True)
     return df
 
-
 def geodetic_to_ecef(lat_deg, lon_deg, alt_m):
-    """Convert WGS84 geodetic coordinates (deg, deg, m) to ECEF (m)."""
+    """
+    Convert WGS84 geodetic coordinates (deg, deg, m) to ECEF (m).
+    """
     lat = np.deg2rad(np.asarray(lat_deg, dtype=float))
     lon = np.deg2rad(np.asarray(lon_deg, dtype=float))
     alt = np.asarray(alt_m, dtype=float)
@@ -163,9 +169,10 @@ def geodetic_to_ecef(lat_deg, lon_deg, alt_m):
     z = (n_rad * (1.0 - WGS84_E2) + alt) * sin_lat
     return np.column_stack([x, y, z])
 
-
 def geodetic_to_enu(lat_deg, lon_deg, alt_m, ref_lat_deg, ref_lon_deg, ref_alt_m=0.0):
-    """Project WGS84 geodetic coordinates into a local East-North-Up (m) frame."""
+    """
+    Project WGS84 geodetic coordinates into a local East-North-Up (m) frame.
+    """
     ecef = geodetic_to_ecef(lat_deg, lon_deg, alt_m)
     ref_ecef = geodetic_to_ecef(ref_lat_deg, ref_lon_deg, ref_alt_m)[0]
     diff = ecef - ref_ecef
@@ -175,29 +182,13 @@ def geodetic_to_enu(lat_deg, lon_deg, alt_m, ref_lat_deg, ref_lon_deg, ref_alt_m
     slat, clat = np.sin(lat0), np.cos(lat0)
     slon, clon = np.sin(lon0), np.cos(lon0)
 
-    rot = np.array([
-        [-slon, clon, 0.0],
-        [-slat * clon, -slat * slon, clat],
-        [clat * clon, clat * slon, slat],
-    ])
+    rot = np.array([[-slon, clon, 0.0], [-slat * clon, -slat * slon, clat], [clat * clon, clat * slon, slat]])
     return diff @ rot.T
 
-
-def clean_gps_dataframe(
-    gps_df,
-    time_column,
-    lat_col="Latitude (deg)",
-    lon_col="Longitude (deg)",
-    alt_col="Altitude (m)",
-    fix_quality_col="Fix Quality",
-    min_fix_quality=1,
-    hdop_col="HDOP",
-    satellites_col="Satellites",
-    max_hdop=5.0,
-    min_satellites=4,
-    max_speed_mps=60.0,
-):
-    """Flag invalid fixes, HDOP/satellite failures, non-increasing times, and position jumps."""
+def clean_gps_dataframe(gps_df, time_column, lat_col="Latitude (deg)", lon_col="Longitude (deg)", alt_col="Altitude (m)", fix_quality_col="Fix Quality", min_fix_quality=1, hdop_col="HDOP", satellites_col="Satellites", max_hdop=5.0, min_satellites=4, max_speed_mps=60.0):
+    """
+    Flag invalid fixes, HDOP/satellite failures, non-increasing times, and position jumps.
+    """
     out = gps_df.copy()
     t = pd.to_numeric(out[time_column], errors="coerce").to_numpy(float)
     lat = pd.to_numeric(out[lat_col], errors="coerce").to_numpy(float)
@@ -217,14 +208,7 @@ def clean_gps_dataframe(
     # Check implied horizontal speed for gross coordinate jumps
     if np.any(valid):
         first_valid = int(np.flatnonzero(valid)[0])
-        enu = geodetic_to_enu(
-            np.where(valid, lat, lat[first_valid]),
-            np.where(valid, lon, lon[first_valid]),
-            np.where(np.isfinite(alt), alt, 0.0),
-            lat[first_valid],
-            lon[first_valid],
-            alt[first_valid] if np.isfinite(alt[first_valid]) else 0.0,
-        )
+        enu = geodetic_to_enu(np.where(valid, lat, lat[first_valid]), np.where(valid, lon, lon[first_valid]), np.where(np.isfinite(alt), alt, 0.0), lat[first_valid], lon[first_valid], alt[first_valid] if np.isfinite(alt[first_valid]) else 0.0)
         out["East (m)"] = np.where(valid, enu[:, 0], np.nan)
         out["North (m)"] = np.where(valid, enu[:, 1], np.nan)
         out["Up (m)"] = np.where(valid & np.isfinite(alt), enu[:, 2], np.nan)
@@ -246,17 +230,10 @@ def clean_gps_dataframe(
     out["GPS Valid"] = valid
     return out
 
-
-def derive_gps_kinematics(
-    gps_df,
-    time_column,
-    speed_col="Speed (m/s)",
-    heading_col="Heading (deg)",
-    east_col="East (m)",
-    north_col="North (m)",
-    valid_col="GPS Valid",
-):
-    """Compute GPS horizontal speed, longitudinal accel, yaw rate, and centripetal accel."""
+def derive_gps_kinematics(gps_df, time_column, speed_col="Speed (m/s)", heading_col="Heading (deg)", east_col="East (m)", north_col="North (m)", valid_col="GPS Valid"):
+    """
+    Compute GPS horizontal speed, longitudinal accel, yaw rate, and centripetal accel.
+    """
     out = gps_df.copy()
     t = pd.to_numeric(out[time_column], errors="coerce").to_numpy(float)
     valid = out[valid_col].to_numpy(bool) if (valid_col and valid_col in out.columns) else np.isfinite(t)
@@ -295,16 +272,7 @@ def derive_gps_kinematics(
             out["GPS Centripetal Acc (m/s^2)"] = speed * yaw_rate_rad
     return out
 
-
-def align_gps_to_imu_timeline(
-    gps_df,
-    gps_time_column,
-    imu_timestamps,
-    columns,
-    max_gap_seconds=1.0,
-    output_time_column="Continuous GPS Time (s)",
-    valid_col="GPS Valid",
-):
+def align_gps_to_imu_timeline(gps_df, gps_time_column, imu_timestamps, columns, max_gap_seconds=1.0, output_time_column="Continuous GPS Time (s)", valid_col="GPS Valid"):
     """Interpolate valid GPS signals onto IMU timestamps, marking outages beyond max_gap_seconds."""
     imu_t = np.asarray(imu_timestamps, dtype=float)
     gps_t = pd.to_numeric(gps_df[gps_time_column], errors="coerce").to_numpy(float)
