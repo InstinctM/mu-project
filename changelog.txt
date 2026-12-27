@@ -1,0 +1,217 @@
+IMU / GNSS PREPROCESSING PROJECT
+FEATURE SUMMARY AND NOTEBOOK CHANGELOG
+
+Current notebooks: ppc_main.ipynb and urbanloco_main.ipynb
+Dataset used for development: PPC Tokyo Run 2 (imu.csv + reference.csv)
+
+======================================================================
+1. MAIN FEATURES INCORPORATED SO FAR
+======================================================================
+
+A. Data loading and quality checks
+- Load the PPC IMU CSV and, where available, the reference navigation CSV.
+- Validate the expected IMU columns and preserve the original raw data.
+- Build a continuous GPS time axis using GPS Week and GPS Time of Week.
+- Inspect timestamp monotonicity, sampling intervals, gaps and missing values.
+- Inspect all six IMU measurement channels (three accelerometer and three gyroscope axes).
+- Keep raw measurements, calibration values and derived signals separate.
+
+B. Stationary-period detection and calibration
+- Identify candidate stationary intervals using reference horizontal velocity.
+- Map reference timestamps to IMU timestamps exactly for this PPC Run 2 recording.
+- Summarise IMU measurements across multiple stationary intervals.
+- Estimate gyroscope zero-rate bias using the median of stationary-interval means.
+- Separate calibration intervals from later held-out stationary intervals for a more independent check.
+- Compare candidate accelerometer gravity/sign conventions using reference roll and pitch.
+- Estimate a provisional residual accelerometer bias after selecting the gravity sign model.
+- Treat stationary-window accelerometer variance as a practical noise proxy, not necessarily intrinsic sensor white noise.
+
+C. Coordinate frames, orientation and gravity compensation
+- Document the PPC mechanical IMU mounting convention as FRD: X forward, Y right, Z down.
+- Keep the documented mechanical mounting convention separate from the empirically checked sign convention of the recorded acceleration channels.
+- Provide a utility to rotate 3D sensor vectors using a rotation matrix.
+- Estimate roll and pitch with a complementary-filter approach using gyroscope integration and accelerometer tilt corrections.
+- Gate accelerometer-based tilt corrections when the acceleration magnitude is inconsistent with gravity.
+- Estimate and subtract the gravity projection to obtain linear-acceleration channels.
+- Explicitly recognise that static gravity observations cannot determine yaw rotation about the gravity vector.
+- Do not invent a fixed mounting rotation where it has not been measured or robustly estimated.
+
+D. Signal filtering and derivatives
+- Apply a time-aware scalar random-walk Kalman filter independently to selected IMU channels.
+- Use per-channel measurement-noise estimates and unit-appropriate process-noise intensities.
+- Handle missing measurements with prediction-only steps rather than automatically fabricating interpolated observations.
+- Apply a zero-phase fourth-order Butterworth low-pass filter (5 Hz in the current experiment) for offline signal analysis.
+- Retain filtered outputs for comparison rather than assuming one filter is universally best.
+- Calculate derivatives such as longitudinal/lateral jerk and yaw angular acceleration using Savitzky-Golay differentiation on filtered signals.
+
+E. Kalman diagnostics and parameter exploration
+- Explore process-noise and measurement-noise settings for the scalar Kalman filter.
+- Remove redundant Q/R ratio combinations where the initial covariance makes the filter response equivalent.
+- Treat raw-versus-filtered difference, retention and correlation as signal-change diagnostics, not as ground-truth accuracy metrics.
+- Use stationary data and independently evaluated dynamic events to guide parameter selection.
+
+F. Candidate driving-event detection
+- Detect sustained positive longitudinal acceleration (candidate harsh acceleration).
+- Detect sustained negative longitudinal acceleration (candidate heavy braking).
+- Detect high lateral acceleration (candidate aggressive cornering).
+- Detect high yaw rate (candidate aggressive directional movement).
+- Detect longitudinal and lateral jerk events.
+- Use hysteresis, sign-consistent event grouping and time-based duration calculations.
+- Add event context such as vertical acceleration to help distinguish road shocks from manoeuvres.
+- Plot and compare selected event segments across raw, Kalman-filtered and Butterworth-filtered signals.
+- Calculate event metrics such as peak, mean, RMS, duration, area and jerk statistics.
+
+G. Reference validation and feature export
+- Match all reference timestamps exactly to the IMU timeline for this PPC Run 2 recording (5 Hz reference and 100 Hz IMU; one reference sample per 20 IMU samples).
+- Compare estimated roll and pitch with Applanix reference attitude using wrapped angular differences.
+- Compare longitudinal acceleration with a smoothed, low-rate reference derived from ENU velocity.
+- Treat acceleration comparison as a diagnostic rather than perfect high-rate acceleration ground truth.
+- Keep reference ground truth separate from future GNSS/IMU estimator inputs.
+- Generate sliding-window features (2-second windows with 1-second stride in the current example) for later anomaly detection or supervised learning.
+- Export processed IMU data and event tables.
+
+H. GNSS / lever-arm clarifications documented
+- Distinguish imu.csv (IMU measurements), reference.csv (Applanix ground truth), and rover.obs (actual vehicle GNSS observations, not included in the current uploads).
+- Do not use reference.csv as the GNSS measurement input to an ESKF, because that would leak ground truth into the estimator.
+- Explain that tilting a GNSS receiver housing does not require rotating latitude/longitude/height; GNSS position is Earth-referenced.
+- Document that the GNSS antenna phase centre may be displaced from the IMU (lever arm).
+- Leave the PPC GNSS lever-arm parameter unset because the repository-level and Tokyo-specific documentation values conflict and require confirmation.
+
+IMPORTANT SCOPE LIMITATIONS
+- The current notebook is a development/preprocessing and validation prototype, not a completed navigation system.
+- It does not yet process the raw rover.obs RINEX GNSS measurements.
+- It does not yet implement IMU/GNSS ESKF sensor fusion.
+- It does not yet establish the physical mounting rotation of the project's eventual Hong Kong test-car hardware.
+- Event thresholds are exploratory signal thresholds, not confirmed driving faults.
+- No official Hong Kong driving-test fault classification or final examination scoring has been implemented.
+
+======================================================================
+2. VERSION-BY-VERSION CHANGELOG
+======================================================================
+
+VERSION 0 — imu_transform.ipynb (original notebook)
+- Loaded the IMU CSV and defined initial Q/R parameters.
+- Implemented a scalar Kalman filter and applied it to IMU columns.
+- Added timestamp inspection.
+- Added sustained-threshold and hysteresis event detection.
+- Added exploratory Q/R tuning and measurement/process variance estimates.
+- Compared candidate filter configurations.
+- Added event plots and event-level metrics (acceleration, jerk, RMS and area measures).
+- Initial limitations included filtering all dataframe columns if selected indiscriminately, fixed-sample timing assumptions in parts of the workflow, and tuning metrics that could favour minimal filtering rather than better event preservation.
+
+VERSION 1 — imu_transform_updated.ipynb
+- Reorganised the notebook into a documented, step-by-step preprocessing workflow.
+- Added explicit IMU measurement-column selection so timestamps and metadata are excluded from filtering.
+- Improved timestamp inspection using observed intervals rather than assuming a fixed sampling frequency.
+- Made the scalar random-walk Kalman filter time-aware by scaling process variance with elapsed time (q * dt).
+- Added prediction-only handling for missing measurements rather than blind interpolation.
+- Supported per-channel Q/R settings and documented the different units/noise characteristics of accelerometer and gyroscope channels.
+- Clarified that stationary sample variance is only a measurement-noise proxy when the true signal is approximately constant.
+- Reframed Q estimation as an exploratory random-walk heuristic, not a definitive parameter estimator.
+- Improved tuning interpretation: raw-to-filtered difference and retention are diagnostics, not accuracy metrics.
+- Made hysteresis event timing and durations timestamp-based.
+- Calculated derivatives on the full signal before slicing event windows.
+- Clarified that accelerometer magnitude is not gravity-compensated linear acceleration magnitude.
+- Added processed-data and event-metric export guidance.
+
+VERSION 2 — imu_transform_updated_v2.ipynb
+- Expanded the notebook from basic signal filtering into attitude estimation and gravity compensation.
+- Added rollover-safe continuous GPS time using GPS Week and GPS Time of Week.
+- Added broader inspection of all six IMU channels, including missing values, ranges and repeated/stuck samples.
+- Added stationary-window statistics for each channel, including gyroscope bias and channel-specific measurement variance.
+- Added gyroscope bias removal before attitude estimation and event analysis.
+- Added a gravity-gated complementary filter to estimate roll and pitch.
+- Added gravity projection and subtraction to derive linear acceleration on X/Y/Z.
+- Applied calibrated per-channel noise parameters to the time-aware scalar Kalman filter.
+- Added a zero-phase fourth-order 5 Hz Butterworth low-pass filter.
+- Added Savitzky-Golay derivative estimation to reduce noisy jerk spikes.
+- Simplified Kalman parameter exploration by removing redundant Q/R ratios.
+- Fixed event grouping with sign-consistent hysteresis and consistent timestamp-based durations.
+- Added vertical-acceleration context to help identify road shocks.
+- Expanded event detection to longitudinal acceleration, braking, lateral acceleration, yaw rate and longitudinal/lateral jerk.
+- Added event comparison plots and reference.csv validation against Applanix attitude and reference-derived acceleration.
+- Added a sliding-window feature extraction starter and CSV export.
+
+VERSION 3 — imu_transform_updated_v3.ipynb (current version)
+- Reframed the notebook around calibration, reference validation and vehicle-dynamics preprocessing.
+- Added dataset facts and documented the PPC mechanical IMU axes as FRD (forward/right/down).
+- Added reference-assisted stationary interval detection using ground-truth horizontal velocity.
+- Added exact mapping of reference timestamps to IMU sample indices; for this run, every 5 Hz reference timestamp aligns with an IMU sample in the 100 Hz stream.
+- Added summaries of the IMU measurements over multiple stationary intervals.
+- Changed gyro-bias estimation to use a robust median of stationary-interval means, with earlier intervals used for calibration and later intervals held out for evaluation.
+- Added reference-gravity projection and comparison of candidate accelerometer sign models.
+- Selects the gravity sign model based on raw residual RMS before bias removal, avoiding a wrong sign model being made to look acceptable by absorbing the error as a large bias.
+- Reports a provisional reference-assisted accelerometer residual bias while noting that it may also absorb alignment/reference-convention error.
+- Added a rotation-matrix utility for sensor-vector coordinate transformations, but deliberately does not invent or fit a full mounting rotation from static gravity data.
+- Clarified that static gravity constrains tilt but cannot determine yaw misalignment.
+- Explicitly separates documented mechanical FRD mounting axes from the empirically supported acceleration gravity/sign model in the CSV data.
+- Improved reference validation with exact timestamp matching, wrapped angular errors and a smoothed 5 Hz ENU-velocity-derived acceleration diagnostic.
+- Added documentation that reference.csv is Applanix ground truth, while the actual vehicle GNSS observations are in the separate rover.obs RINEX file.
+- Added a warning not to feed reference.csv into the ESKF as if it were raw GNSS input.
+- Documented that GPS housing tilt does not call for rotating geographic coordinates; antenna-to-IMU lever arm is the relevant integration geometry.
+- Left the GNSS lever-arm parameter unset because two PPC documentation sources provide conflicting Tokyo values that need confirmation.
+- Retained filtering, derivative estimation, candidate event detection, event metrics, sliding-window feature extraction and export from v2.
+
+======================================================================
+3. CURRENT ROADMAP POSITION
+======================================================================
+
+Stage 1 — Sensor specifications and data acquisition:
+- PPC mock-data specifications and CSV inputs are available.
+- Actual data acquisition from the project's Hong Kong test vehicle remains outstanding.
+
+Stage 2 — Exploratory data analysis and data-quality checks:
+- Completed for the current PPC Run 2 CSVs.
+
+Stage 3 — Sensor calibration and coordinate alignment:
+- In progress. Multiple stationary intervals, robust gyro-bias estimation, reference-assisted accelerometer sign/bias diagnostics and rotation utilities are present.
+- Still requires final confirmation of sensor/channel sign conventions and mounting alignment, especially for the project's own vehicle hardware.
+
+Stage 4 — Signal preprocessing and feature extraction:
+- Prototype implemented: scalar Kalman, Butterworth filtering, gravity compensation, derivatives, candidate events, event metrics and window features.
+- Thresholds and feature definitions still need validation against suitable labelled driving data.
+
+Stage 5 — Reference-data validation:
+- In progress. Attitude and low-rate acceleration comparisons are implemented, but the results and assumptions require further investigation and stronger validation.
+
+Stage 6 — GPS preprocessing and IMU/GNSS ESKF fusion:
+- Not started. The next data input for the PPC experiment is rover.obs (RINEX GNSS observations), or later the project's own GPS NMEA stream.
+
+Stage 7 — Driving-fault assessment and examination scoring:
+- Not started. Current detected events are candidate vehicle-dynamics events, not confirmed examination faults.
+
+NEXT RECOMMENDED MILESTONE
+- Finish validating IMU calibration and coordinate/sign conventions against the PPC reference data.
+- Obtain and inspect rover.obs; build a separate GNSS ingestion, quality-control and position/velocity pipeline.
+- Only after both IMU and GNSS streams are independently understood and validated, implement ESKF and evaluate it against reference.csv as held-out ground truth.
+
+END OF SUMMARY
+
+======================================================================
+VERSION 4 — Shared IMU conventions (ppc_main.ipynb / urbanloco_main.ipynb)
+======================================================================
+
+- Moved axis conversion to the preprocessing boundary. Native biases are
+  subtracted before rotating corrected vectors into FLU. PPC acceleration
+  uses the reference-assisted sign-model diagnostic; the gyro FRD-to-FLU
+  mapping and UrbanLoco axis mappings remain provisional.
+- Exposed unfiltered Specific Force X/Y/Z (m/s^2) and Ang Rate X/Y/Z
+  Bias-Corrected (deg/s) for the existing ENU ESKF interface. These retain
+  original timestamps and gravity in specific force.
+- Kept gravity-compensated linear acceleration, zero-phase filtering and
+  derivatives on the offline driving-analysis branch. Offline filters and
+  derivatives now split at missing samples and gaps over three median intervals.
+- Recorded native and FLU bias estimates, rotated stationary covariance
+  proxies, units, transforms and calibration settings in notebook-generated
+  calibration JSON files. UrbanLoco's accelerometer bias assumes a level
+  stationary window and is confounded with tilt.
+- Retained PPC held-out Applanix attitude validation. Absolute heading remains
+  unobservable from a six-axis IMU alone.
+- Actual recordings are required to verify axis directions, scale, stationary
+  assumptions and held-out accuracy. No dataset validation results were generated
+  for this revision.
+
+CURRENT NEXT MILESTONE
+- Verify frame assumptions on the recordings, then integrate the unfiltered
+  IMU outputs with independently processed GNSS measurements. Keep Applanix
+  reference data reserved for calibration and evaluation.

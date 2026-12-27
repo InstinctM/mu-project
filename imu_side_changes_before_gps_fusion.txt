@@ -1,0 +1,175 @@
+IMU-SIDE CHANGES BEFORE MOVING ON TO GPS AND SENSOR FUSION
+==========================================================
+
+Objective
+---------
+Make the PPC and UrbanLoco IMU pipelines produce consistent, physically
+meaningful measurements that can be used by the same downstream sensor-fusion
+algorithm. The goal is integration readiness, not a perfect or production-grade
+IMU calibration.
+
+1. STANDARDISE THE COORDINATE FRAME
+-----------------------------------
+Use FLU (Forward-Left-Up) as the common vehicle body frame for both datasets.
+The current ESKF implementation assumes FLU body-frame measurements and an
+ENU navigation frame.
+
+Important: setting ACCEL_GRAVITY_MODEL = "FLU" does not itself transform raw
+sensor vectors into FLU. It controls gravity-related calculations.
+
+Actions:
+- Establish the actual native coordinate frame and axis directions for each
+  dataset.
+- Define the appropriate native-sensor-to-FLU transformation for each dataset.
+- Apply the same transformation to accelerometer and gyroscope vectors.
+- Express bias values and covariance matrices in the transformed frame too.
+- Remove or replace hidden per-axis sign corrections that are acting as
+  substitutes for a proper coordinate transformation.
+
+Do not automatically apply the FRD-to-FLU transformation to PPC. First verify
+the actual recorded axis directions using stationary gravity measurements and
+reference attitude data.
+
+2. STANDARDISE THE IMU OUTPUT CONVENTIONS
+-----------------------------------------
+Both notebooks should produce the same output conventions, regardless of
+their original dataset formats.
+
+Recommended conventions:
+- Coordinate frame: FLU
+- Navigation frame: ENU
+- Timestamp: continuous seconds
+- Accelerometer: m/s^2
+- Gyroscope: rad/s preferred
+- Acceleration for fusion: calibrated specific force
+- Acceleration for driving analysis: gravity-compensated linear acceleration
+
+The current ESKF implementation expects gyroscope values in degrees per
+second and converts them internally to radians per second. Either update the
+ESKF interface to accept rad/s or retain degrees per second temporarily.
+Whichever convention is chosen must be explicit and consistent across the
+pipeline.
+
+The downstream fusion code should receive the same type of data from either
+dataset without needing dataset-specific corrections.
+
+3. PRESERVE TWO SEPARATE ACCELERATION OUTPUTS
+---------------------------------------------
+Keep two distinct acceleration representations.
+
+A. Calibrated specific force - for sensor fusion
+   This is the accelerometer measurement after bias correction and
+   coordinate-frame transformation, with gravity still present. The ESKF
+   needs this because it performs gravity compensation internally during
+   navigation-state propagation.
+
+B. Gravity-compensated linear acceleration - for driving analysis
+   This is the acceleration after gravity has been removed using the
+   estimated roll and pitch. Use this for driving-event detection, such as
+   braking, acceleration and cornering.
+
+Do not feed gravity-compensated linear acceleration into the current ESKF.
+That would effectively remove gravity twice.
+
+4. CONSOLIDATE CALIBRATION AND VALIDATION OUTPUTS
+-------------------------------------------------
+There is no need to restart the existing IMU calibration work. Check that the
+current calibration process produces and retains the information needed by
+downstream processing.
+
+Check that:
+- Accelerometer and gyroscope biases are estimated and recorded.
+- Stationary gyroscope measurements are approximately zero after bias
+  correction.
+- Stationary linear acceleration is approximately zero after gravity
+  compensation.
+- Roll and pitch estimates have been checked against the Applanix reference
+  on held-out data.
+- Calibration metadata records the coordinate frame, units, bias estimates
+  and relevant calibration settings.
+
+A six-axis IMU can provide roll and pitch estimates, but it cannot
+independently determine absolute yaw or heading.
+
+Full accelerometer scale-factor and cross-axis calibration can be revisited
+later. They are not necessarily blockers for beginning GPS and sensor-fusion
+development, provided the current calibration limitations are documented.
+
+5. SEPARATE FILTERING FOR ANALYSIS FROM DATA USED FOR FUSION
+------------------------------------------------------------
+Existing filtering and preprocessing functions are useful for driving
+analysis, but not every operation is appropriate for the ESKF.
+
+Actions:
+- Keep zero-phase Butterworth filtering on the analysis branch, where using
+  future samples is acceptable.
+- Avoid zero-phase filtering on the navigation branch supplied to the ESKF,
+  because it is unsuitable for real-time processing.
+- Check that missing samples and long timestamp gaps are not silently
+  interpolated or filtered across.
+- Preserve original measurement timing and sampling information for fusion.
+
+This does not require a completely separate IMU pipeline. Keep the navigation
+and driving-analysis outputs distinct.
+
+6. RUN FINAL CONSISTENCY CHECKS
+-------------------------------
+Before considering the IMU side ready for integration, run the following
+checks:
+
+- Both datasets use FLU with the same physical axis directions.
+- Accelerometer units are m/s^2.
+- Gyroscope units follow one documented, consistent convention.
+- Stationary gyro is approximately zero after calibration.
+- Stationary linear acceleration is approximately zero.
+- Specific force retains gravity.
+- Linear acceleration has gravity removed.
+- Timestamps are correct, monotonic and expressed consistently.
+- Roll and pitch have been checked against independent reference data.
+
+RECOMMENDED ORDER OF WORK
+-------------------------
+1. Align the coordinate frames.
+   Confirm the actual native sensor frame for PPC and UrbanLoco, then
+   transform both into FLU.
+
+2. Align the output conventions.
+   Make both notebooks produce the same units, timestamps, frame metadata
+   and output columns.
+
+3. Separate specific force from linear acceleration.
+   Ensure the fusion branch retains gravity and the driving-analysis branch
+   removes it.
+
+4. Review calibration and filtering.
+   Confirm that bias corrections, reference validation and navigation-versus-
+   analysis filtering are appropriate.
+
+5. Run the consistency checks.
+   Verify that both datasets satisfy the same output contract.
+
+WHAT CAN WAIT UNTIL LATER
+-------------------------
+Do not expand the IMU functionality unnecessarily before moving on. These
+items can be revisited as the project develops:
+
+- Full accelerometer scale-factor and cross-axis calibration.
+- More sophisticated attitude estimation and absolute heading estimation.
+- Advanced filtering and noise-model tuning.
+- Further ESKF robustness improvements, such as innovation gating and more
+  comprehensive covariance diagnostics.
+- Production-grade handling of sensor outages and irregular sampling.
+
+WHEN TO MOVE ON
+---------------
+The IMU side is sufficiently prepared for the next stage when both PPC and
+UrbanLoco can produce calibrated FLU measurements with consistent units and
+timestamps, while preserving the distinction between specific force and
+gravity-compensated linear acceleration.
+
+At that point, stop expanding the IMU pipeline and move on to GPS
+preprocessing. Integrate the two streams and address remaining IMU issues as
+they become apparent during fusion validation.
+
+The objective is to make the IMU pipeline consistent and integration-ready,
+not perfect before GPS and ESKF development begins.

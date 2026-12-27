@@ -6,7 +6,10 @@ import numpy as np
 import pandas as pd
 from scipy.signal import butter, savgol_filter, sosfiltfilt
 
-from .imu_calibration import GRAVITY_MPS2
+from .imu_calibration import GRAVITY_MPS2, rotate_sensor_vectors
+
+SPECIFIC_FORCE_COLUMNS = [f"Specific Force {axis} (m/s^2)" for axis in "XYZ"]
+FLU_GYRO_COLUMNS = [f"Ang Rate {axis} Bias-Corrected (deg/s)" for axis in "XYZ"]
 
 def roll_pitch_from_accel(ax, ay, az, accel_model="FLU"):
     """
@@ -36,7 +39,7 @@ def gravity_projection_body(roll_rad, pitch_rad, gravity=GRAVITY_MPS2, accel_mod
         return gravity * sin_p, -gravity * cos_p * sin_r, -gravity * cos_p * cos_r
     raise ValueError("Unsupported accel_model.")
 
-def estimate_attitude_complementary(acc_x, acc_y, acc_z, gyro_x_dps, gyro_y_dps, gyro_z_dps, timestamps, alpha=0.0005, accel_gate_mps2=0.20, gravity=GRAVITY_MPS2, accel_model="FLU", gyro_signs=(1.0, -1.0, -1.0), init_slice=None, time_constant_s=20.0):
+def estimate_attitude_complementary(acc_x, acc_y, acc_z, gyro_x_dps, gyro_y_dps, gyro_z_dps, timestamps, alpha=0.0005, accel_gate_mps2=0.20, gravity=GRAVITY_MPS2, init_slice=None, time_constant_s=20.0):
     """
     Estimate roll and pitch (radians) with a gated 6-axis complementary filter.
     """
@@ -56,8 +59,6 @@ def estimate_attitude_complementary(acc_x, acc_y, acc_z, gyro_x_dps, gyro_y_dps,
         raise ValueError("alpha must be in [0, 1] and accel_gate_mps2 must be positive.")
     if time_constant_s is not None and time_constant_s <= 0:
         raise ValueError("time_constant_s must be positive when provided.")
-    if len(gyro_signs) != 3:
-        raise ValueError("gyro_signs must contain three axis signs.")
 
     n = len(t)
     roll = np.full(n, np.nan, dtype=float)
@@ -70,29 +71,35 @@ def estimate_attitude_complementary(acc_x, acc_y, acc_z, gyro_x_dps, gyro_y_dps,
         s_idx, e_idx = init_slice
         if not (0 <= s_idx < e_idx <= n):
             raise ValueError("init_slice is outside the data range.")
-        r0, p0 = roll_pitch_from_accel(np.nanmean(ax[s_idx:e_idx]), np.nanmean(ay[s_idx:e_idx]), np.nanmean(az[s_idx:e_idx]), accel_model=accel_model)
+        r0, p0 = roll_pitch_from_accel(np.nanmean(ax[s_idx:e_idx]), np.nanmean(ay[s_idx:e_idx]), np.nanmean(az[s_idx:e_idx]), accel_model="FLU")
         first_idx = int(s_idx)
     else:
         first_idx = int(np.flatnonzero(acc_valid)[0])
-        r0, p0 = roll_pitch_from_accel(ax[first_idx], ay[first_idx], az[first_idx], accel_model=accel_model)
+        r0, p0 = roll_pitch_from_accel(ax[first_idx], ay[first_idx], az[first_idx], accel_model="FLU")
 
     curr_roll, curr_pitch = float(r0), float(p0)
     roll[first_idx], pitch[first_idx] = curr_roll, curr_pitch
-    sign_p, sign_q, sign_r = [float(v) for v in gyro_signs]
 
+    median_dt = np.median(np.diff(t)) if n > 1 else np.inf
     for k in range(first_idx + 1, n):
         dt = t[k] - t[k - 1]
+        if dt > 3 * median_dt or not np.isfinite(curr_roll):
+            # Restart from a gravity-consistent sample after an outage.
+            if acc_valid[k] and abs(np.linalg.norm([ax[k], ay[k], az[k]]) - gravity) <= accel_gate_mps2:
+                curr_roll, curr_pitch = roll_pitch_from_accel(ax[k], ay[k], az[k])
+            else:
+                curr_roll, curr_pitch = np.nan, np.nan
+            roll[k], pitch[k] = curr_roll, curr_pitch
+            continue
         if np.isfinite(gx[k]) and np.isfinite(gy[k]) and np.isfinite(gz[k]):
-            p_rate = sign_p * np.deg2rad(gx[k])
-            q_rate = sign_q * np.deg2rad(gy[k])
-            r_rate = sign_r * np.deg2rad(gz[k])
+            p_rate, q_rate, r_rate = np.deg2rad([gx[k], gy[k], gz[k]])
 
             sin_r, cos_r = np.sin(curr_roll), np.cos(curr_roll)
             cos_p = np.cos(curr_pitch)
             tan_p = np.sin(curr_pitch) / (np.sign(cos_p) * max(abs(cos_p), 1e-4) if cos_p != 0 else 1e-4)
             
-            roll_dot = p_rate + (q_rate * sin_r + r_rate * cos_r) * tan_p
-            pitch_dot = q_rate * cos_r - r_rate * sin_r
+            roll_dot = p_rate - (q_rate * sin_r + r_rate * cos_r) * tan_p
+            pitch_dot = -q_rate * cos_r + r_rate * sin_r
 
             # Complementary Filter to proprogate orientation into gyro
             pred_roll = curr_roll + roll_dot * dt
@@ -103,7 +110,7 @@ def estimate_attitude_complementary(acc_x, acc_y, acc_z, gyro_x_dps, gyro_y_dps,
         if acc_valid[k]:
             acc_norm = np.sqrt(ax[k] ** 2 + ay[k] ** 2 + az[k] ** 2)
             if abs(acc_norm - gravity) <= accel_gate_mps2:
-                acc_roll, acc_pitch = roll_pitch_from_accel(ax[k], ay[k], az[k], accel_model=accel_model)
+                acc_roll, acc_pitch = roll_pitch_from_accel(ax[k], ay[k], az[k], accel_model="FLU")
                 alpha_k = dt / (time_constant_s + dt) if time_constant_s is not None else alpha
                 # Accelerometer Gating: Only trust the derived acc if the magnitude is close to gravity
                 curr_roll = (1.0 - alpha_k) * pred_roll + alpha_k * acc_roll
@@ -124,8 +131,8 @@ def apply_bias_and_gravity_compensation(
     gyro_columns,
     gyro_bias=None,
     accel_bias=None,
-    accel_model="FLU",
-    gyro_signs=(1.0, -1.0, -1.0),
+    accel_to_flu=None,
+    gyro_to_flu=None,
     alpha=0.0005,
     time_constant_s=20.0,
     accel_gate_mps2=0.20,
@@ -135,7 +142,7 @@ def apply_bias_and_gravity_compensation(
     bias_corrected_gyro_columns=None,
 ):
     """
-    Subtract sensor biases, estimate roll/pitch, and remove gravity projection.
+    Write FLU specific force and rates, then derive gravity-compensated acceleration.
     """
     if len(acc_columns) != 3 or len(gyro_columns) != 3:
         raise ValueError("acc_columns and gyro_columns must each contain 3 axis columns (X, Y, Z).")
@@ -149,20 +156,26 @@ def apply_bias_and_gravity_compensation(
     acc_bc_cols = (
         list(bias_corrected_acc_columns)
         if bias_corrected_acc_columns is not None
-        else [f"{c.replace(' (m/s^2)', '')} Bias-Corrected (m/s^2)" for c in acc_columns]
+        else list(SPECIFIC_FORCE_COLUMNS)
     )
     gyro_bc_cols = (
         list(bias_corrected_gyro_columns)
         if bias_corrected_gyro_columns is not None
-        else [f"{c.replace(' (deg/s)', '')} Bias-Corrected (deg/s)" for c in gyro_columns]
+        else list(FLU_GYRO_COLUMNS)
     )
     if len(acc_bc_cols) != 3 or len(gyro_bc_cols) != 3:
         raise ValueError("bias_corrected_acc_columns and bias_corrected_gyro_columns must each contain 3 column names.")
 
-    for col, bc_col in zip(acc_columns, acc_bc_cols):
-        work_df[bc_col] = pd.to_numeric(work_df[col], errors="coerce") - accel_bias.get(col, 0.0)
-    for col, bc_col in zip(gyro_columns, gyro_bc_cols):
-        work_df[bc_col] = pd.to_numeric(work_df[col], errors="coerce") - gyro_bias.get(col, 0.0)
+    # Biases are supplied in native axes. Rotate corrected vectors into FLU.
+    accel_to_flu = np.eye(3) if accel_to_flu is None else accel_to_flu
+    gyro_to_flu = np.eye(3) if gyro_to_flu is None else gyro_to_flu
+    for columns, output_columns, bias, rotation in (
+        (acc_columns, acc_bc_cols, accel_bias, accel_to_flu),
+        (gyro_columns, gyro_bc_cols, gyro_bias, gyro_to_flu),
+    ):
+        native = work_df[columns].apply(pd.to_numeric, errors="coerce").to_numpy(float)
+        corrected = native - np.array([bias.get(c, 0.0) for c in columns])
+        work_df[output_columns] = rotate_sensor_vectors(corrected, rotation)
 
     roll_rad, pitch_rad = estimate_attitude_complementary(
         acc_x=work_df[acc_bc_cols[0]],
@@ -174,13 +187,11 @@ def apply_bias_and_gravity_compensation(
         timestamps=timestamps,
         alpha=alpha,
         accel_gate_mps2=accel_gate_mps2,
-        accel_model=accel_model,
-        gyro_signs=gyro_signs,
         init_slice=init_slice,
         time_constant_s=time_constant_s,
     )
 
-    gx_proj, gy_proj, gz_proj = gravity_projection_body(roll_rad, pitch_rad, accel_model=accel_model)
+    gx_proj, gy_proj, gz_proj = gravity_projection_body(roll_rad, pitch_rad, accel_model="FLU")
     work_df["Estimated Roll (deg)"] = np.rad2deg(roll_rad)
     work_df["Estimated Pitch (deg)"] = np.rad2deg(pitch_rad)
     work_df[linear_acc_columns[0]] = work_df[acc_bc_cols[0]].to_numpy(float) - gx_proj
@@ -248,6 +259,19 @@ def scalar_kalman_filter(measurements, timestamps, process_noise_intensity, meas
 
     return estimates, gains
 
+def _valid_segments(valid, timestamps):
+    """Yield contiguous finite runs, splitting also at unusually long time gaps."""
+    t = np.asarray(timestamps, dtype=float)
+    if len(t) < 2:
+        return
+    dt = np.diff(t)
+    breaks = (~valid[:-1]) | (~valid[1:]) | (dt > 3 * np.median(dt))
+    edges = np.r_[0, np.flatnonzero(breaks) + 1, len(t)]
+    for start, end in zip(edges[:-1], edges[1:]):
+        if valid[start]:
+            yield slice(start, end)
+
+
 def zero_phase_butterworth_filter(measurements, timestamps, cutoff_hz=5.0, order=4):
     """
     Apply an offline zero-phase Butterworth low-pass filter, preserving NaN flags.
@@ -263,20 +287,18 @@ def zero_phase_butterworth_filter(measurements, timestamps, cutoff_hz=5.0, order
     if not (0 < cutoff_hz < 0.5 * fs):
         raise ValueError(f"cutoff_hz ({cutoff_hz}) must lie in (0, Nyquist={0.5 * fs:.2f} Hz).")
 
+    if not np.all(np.isfinite(t)) or np.any(dt <= 0):
+        raise ValueError("timestamps must be finite and strictly increasing.")
     valid = np.isfinite(z)
     if not np.any(valid):
         raise ValueError("No finite measurements available.")
 
-    # sosfiltfilt requires finite values; bridge missing samples temporarily, then restore NaNs.
-    if np.all(valid):
-        z_filled = z
-    else:
-        idx = np.arange(z.size)
-        z_filled = np.interp(idx, idx[valid], z[valid])
-
     sos = butter(N=order, Wn=cutoff_hz, btype="low", fs=fs, output="sos")
-    filtered = sosfiltfilt(sos, z_filled)
-    filtered[~valid] = np.nan
+    padlen = 3 * (2 * len(sos) + 1)
+    filtered = np.full(z.shape, np.nan)
+    for segment in _valid_segments(valid, t):
+        if len(z[segment]) > padlen:
+            filtered[segment] = sosfiltfilt(sos, z[segment], padlen=padlen)
     return filtered
 
 
@@ -332,33 +354,25 @@ def calculate_signal_derivative(signal, timestamps, method="savgol", window_seco
     if not np.any(valid):
         return np.full(values.size, np.nan, dtype=float)
 
-    if np.all(valid):
-        filled = values
-    else:
-        idx = np.arange(values.size)
-        filled = np.interp(idx, idx[valid], values[valid])
+    if method not in ("gradient", "savgol"):
+        raise ValueError("method must be 'savgol' or 'gradient'.")
 
-    if method == "gradient":
-        deriv = np.gradient(filled, t)
-    elif method == "savgol":
-        median_dt = float(np.median(np.diff(t)))
+    deriv = np.full(values.shape, np.nan)
+    for segment in _valid_segments(valid, t):
+        part, part_t = values[segment], t[segment]
+        if len(part) < 2:
+            continue
+        median_dt = float(np.median(np.diff(part_t)))
         win = int(round(window_seconds / median_dt))
         if win % 2 == 0:
             win += 1
         win = max(win, polyorder + 2 if (polyorder + 2) % 2 == 1 else polyorder + 3)
-        # Odd window length so sample can sit in the middle
-        # Instead of taking the derivative of a sample that might yield extreme values
-        # Fit a polynomial curve to the window using least squares and take the derivative of that
-        # This reduces noise sensitivity while preserving trends and changes
-        if win > values.size:
-            deriv = np.gradient(filled, t)
+        if method == "gradient" or win > len(part):
+            deriv[segment] = np.gradient(part, part_t)
         else:
-            deriv = savgol_filter(filled, window_length=win, polyorder=polyorder, deriv=1, delta=median_dt)
-    else:
-        raise ValueError("method must be 'savgol' or 'gradient'.")
-
-    deriv[~valid] = np.nan
+            deriv[segment] = savgol_filter(part, window_length=win, polyorder=polyorder, deriv=1, delta=median_dt)
     return deriv
+
 
 def preprocess_imu_dataframe(
     dataframe,
@@ -369,8 +383,8 @@ def preprocess_imu_dataframe(
     process_noise_intensity_by_channel=None,
     gyro_bias=None,
     accel_bias=None,
-    accel_model="FLU",
-    gyro_signs=(1.0, -1.0, -1.0),
+    accel_to_flu=None,
+    gyro_to_flu=None,
     time_constant_s=20.0,
     accel_gate_mps2=0.20,
     butter_cutoff_hz=5.0,
@@ -383,12 +397,13 @@ def preprocess_imu_dataframe(
     bias_corrected_gyro_columns=None,
 ):
     """
-    End-to-end reusable IMU preprocessing pipeline for ML and downstream fusion.
+    Produce unfiltered FLU specific force/rates for fusion and offline analysis outputs.
+    Gyro output is in deg/s for the existing ESKF interface.
     """
     gyro_bc_cols = (
         list(bias_corrected_gyro_columns)
         if bias_corrected_gyro_columns is not None
-        else [f"{c.replace(' (deg/s)', '')} Bias-Corrected (deg/s)" for c in gyro_columns]
+        else list(FLU_GYRO_COLUMNS)
     )
 
     work_df = apply_bias_and_gravity_compensation(
@@ -398,8 +413,8 @@ def preprocess_imu_dataframe(
         gyro_columns=gyro_columns,
         gyro_bias=gyro_bias,
         accel_bias=accel_bias,
-        accel_model=accel_model,
-        gyro_signs=gyro_signs,
+        accel_to_flu=accel_to_flu,
+        gyro_to_flu=gyro_to_flu,
         time_constant_s=time_constant_s,
         accel_gate_mps2=accel_gate_mps2,
         init_slice=init_slice,
@@ -409,9 +424,14 @@ def preprocess_imu_dataframe(
     )
 
     compensated_channels = [*linear_acc_columns, *gyro_bc_cols]
+    # Propagate the native diagonal noise approximation into FLU.
+    ra = np.eye(3) if accel_to_flu is None else np.asarray(accel_to_flu)
+    rg = np.eye(3) if gyro_to_flu is None else np.asarray(gyro_to_flu)
+    acc_cov = ra @ np.diag([measurement_variance_by_channel[c] for c in acc_columns]) @ ra.T
+    gyro_cov = rg @ np.diag([measurement_variance_by_channel[c] for c in gyro_columns]) @ rg.T
     variance_map = {
-        **{lin_col: measurement_variance_by_channel[acc_col] for lin_col, acc_col in zip(linear_acc_columns, acc_columns)},
-        **{bc_col: measurement_variance_by_channel[gyro_col] for bc_col, gyro_col in zip(gyro_bc_cols, gyro_columns)},
+        **dict(zip(linear_acc_columns, np.diag(acc_cov))),
+        **dict(zip(gyro_bc_cols, np.diag(gyro_cov))),
     }
     if process_noise_intensity_by_channel is None:
         q_map = {

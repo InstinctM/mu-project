@@ -146,3 +146,28 @@ def compare_stationary_accel_sign_models(measured_acceleration, reference_roll_d
         })
         bias_by_model[model] = bias
     return pd.DataFrame(rows).sort_values("raw_residual_rms_mps2"), bias_by_model
+
+def calibration_metadata(acc_columns, gyro_columns, accel_bias, gyro_bias, variances,
+                         accel_to_flu, gyro_to_flu, settings):
+    """Record native calibration and its FLU representation (gyro in deg/s)."""
+    result = {
+        "body_frame": "FLU", "navigation_frame": "ENU", "time_unit": "s",
+        "accel_unit": "m/s^2", "gyro_unit": "deg/s",
+        "fusion_acceleration": "calibrated specific force, gravity retained",
+        "settings": settings,
+    }
+    for name, columns, bias, rotation in (
+        ("accelerometer", acc_columns, accel_bias, accel_to_flu),
+        ("gyroscope", gyro_columns, gyro_bias, gyro_to_flu),
+    ):
+        rotation = np.asarray(rotation, dtype=float)
+        native_bias = np.array([bias.get(c, 0.0) for c in columns])
+        covariance = np.diag([variances[c] for c in columns])
+        result[name] = {
+            "native_columns": list(columns),
+            "native_to_flu": rotation.tolist(),
+            "native_bias": native_bias.tolist(),
+            "flu_bias": (rotation @ native_bias).tolist(),
+            "flu_stationary_covariance_proxy": (rotation @ covariance @ rotation.T).tolist(),
+        }
+    return result
