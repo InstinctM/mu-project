@@ -196,3 +196,44 @@ def calibration_metadata(acc_columns, gyro_columns, accel_bias, gyro_bias, varia
             "flu_stationary_covariance_proxy": flu_cov.tolist(),
         }
     return result
+
+def find_imu_stationary_intervals(dataframe, timestamps, acc_columns, gyro_columns, window_seconds=2.0, accel_std_limit=0.25, gyro_std_limit=0.5, gyro_mean_limit=3.0, gravity_tolerance=0.5):
+    """
+    Score non-overlapping IMU windows. Indices use an exclusive end.
+
+    Low motion is only a candidate stop. Constant-speed travel can look identical.
+    Thresholds use m/s^2 and deg/s and should be reviewed per sensor.
+    """
+    t = np.asarray(timestamps, dtype=float)
+    if len(t) != len(dataframe) or len(t) < 2 or not np.all(np.isfinite(t)) or np.any(np.diff(t) <= 0):
+        raise ValueError("Require finite increasing timestamps matching the IMU rows.")
+    if min(window_seconds, accel_std_limit, gyro_std_limit, gyro_mean_limit, gravity_tolerance) <= 0:
+        raise ValueError("Window and thresholds must be positive.")
+    
+    acc = dataframe[list(acc_columns)].apply(pd.to_numeric, errors="coerce").to_numpy(float)
+    gyro = dataframe[list(gyro_columns)].apply(pd.to_numeric, errors="coerce").to_numpy(float)
+    dt = np.median(np.diff(t))
+    breaks = np.r_[0, np.flatnonzero(np.diff(t) > 3 * dt) + 1, len(t)]
+    rows = []
+
+    for left, right in zip(breaks[:-1], breaks[1:]):
+        start = int(left)
+        while start < right:
+            end = min(int(np.searchsorted(t, t[start] + window_seconds)), int(right))
+            if end - start < 2 or t[end - 1] - t[start] + dt < window_seconds * 0.9:
+                break
+            a, g = acc[start:end], gyro[start:end]
+            if np.all(np.isfinite(a)) and np.all(np.isfinite(g)):
+                a_std = float(np.linalg.norm(a.std(axis=0, ddof=1)))
+                g_std = float(np.linalg.norm(g.std(axis=0, ddof=1)))
+                g_mean = float(np.linalg.norm(g.mean(axis=0)))
+                gravity_error = abs(float(np.linalg.norm(a.mean(axis=0))) - GRAVITY_MPS2)
+                ratios = [a_std / accel_std_limit, g_std / gyro_std_limit, g_mean / gyro_mean_limit, gravity_error / gravity_tolerance]
+                rows.append({"start_index": start, "end_index": end,
+                             "start_time_s": float(t[start]), "end_time_s": float(t[end - 1]),
+                             "duration_s": float(t[end - 1] - t[start]),
+                             "accel_std_mps2": a_std, "gyro_std_dps": g_std,
+                             "gyro_mean_norm_dps": g_mean, "gravity_error_mps2": gravity_error,
+                             "quality_score": max(ratios), "candidate": max(ratios) <= 1})
+            start = end
+    return pd.DataFrame(rows, columns=["start_index", "end_index", "start_time_s", "end_time_s", "duration_s", "accel_std_mps2", "gyro_std_dps", "gyro_mean_norm_dps", "gravity_error_mps2", "quality_score", "candidate"])

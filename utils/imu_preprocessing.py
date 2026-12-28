@@ -71,17 +71,25 @@ def estimate_attitude_complementary(acc_x, acc_y, acc_z, gyro_x_dps, gyro_y_dps,
         s_idx, e_idx = init_slice
         if not (0 <= s_idx < e_idx <= n):
             raise ValueError("init_slice is outside the data range.")
-        r0, p0 = roll_pitch_from_accel(np.nanmean(ax[s_idx:e_idx]), np.nanmean(ay[s_idx:e_idx]), np.nanmean(az[s_idx:e_idx]), accel_model="FLU")
-        first_idx = int(s_idx)
-    else:
-        first_idx = int(np.flatnonzero(acc_valid)[0])
-        r0, p0 = roll_pitch_from_accel(ax[first_idx], ay[first_idx], az[first_idx], accel_model="FLU")
+        r0, p0 = roll_pitch_from_accel(np.nanmean(ax[s_idx:e_idx]), np.nanmean(ay[s_idx:e_idx]), np.nanmean(az[s_idx:e_idx]))
+    first_idx = int(np.flatnonzero(acc_valid)[0])
+    if init_slice is None or first_idx < s_idx:
+        r0, p0 = roll_pitch_from_accel(ax[first_idx], ay[first_idx], az[first_idx])
+    reset_idx = int(init_slice[0]) if init_slice is not None else first_idx
+    if reset_idx < first_idx:
+        raise ValueError("Initialization window starts before the first valid acceleration sample.")
+    if init_slice is not None:
+        reset_attitude = roll_pitch_from_accel(np.nanmean(ax[s_idx:e_idx]), np.nanmean(ay[s_idx:e_idx]), np.nanmean(az[s_idx:e_idx]))
 
     curr_roll, curr_pitch = float(r0), float(p0)
     roll[first_idx], pitch[first_idx] = curr_roll, curr_pitch
 
     median_dt = np.median(np.diff(t)) if n > 1 else np.inf
     for k in range(first_idx + 1, n):
+        if init_slice is not None and k == reset_idx:
+            curr_roll, curr_pitch = reset_attitude
+            roll[k], pitch[k] = curr_roll, curr_pitch
+            continue
         dt = t[k] - t[k - 1]
         if dt > 3 * median_dt or not np.isfinite(curr_roll):
             # Restart from a gravity-consistent sample after an outage.
