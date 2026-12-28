@@ -1,0 +1,69 @@
+IMU & GPS PREPROCESSING PROJECT - SUMMARY, GAPS, AND ROADMAP
+Last updated: 2026-12-28
+Notebooks: ppc_main.ipynb, urbanloco_main.ipynb
+Package: utils/
+
+======================================================================
+1. WHAT WE HAVE IMPLEMENTED SO FAR
+======================================================================
+
+- Modular `utils/` package architecture
+  * Separated monolithic notebook code into single-responsibility modules:
+    - utils/data_loader.py: CSV loading, GPS-week rollover unwrapping, timestamp and channel quality audits.
+    - utils/imu_calibration.py: Stationary window calibration, multi-stop median calibration, reference-assisted FLU/FRD gravity sign comparison, unified `IMU_FRAME` transform helper (`FRAME_TO_FLU` / `get_frame_to_flu`), vector rotation, and JSON metadata export.
+    - utils/imu_preprocessing.py: FLU complementary attitude filter (accelerometer-gated, time-constant-based, restarts across data gaps), bias and gravity compensation (skipping matrix multiplies when already FLU / `None`), causal time-aware scalar Kalman filter, zero-phase Butterworth LPF (split across gaps), Savitzky-Golay time derivatives (jerk and yaw angular acceleration), and end-to-end `preprocess_imu_dataframe`.
+    - utils/gps_preprocessing.py: NMEA GGA/RMC parsing, WGS84 -> ECEF -> ENU projection, fix/HDOP/satellite/jump outlier cleaning (`clean_gps_dataframe`), GPS kinematics (`derive_gps_kinematics`), and IMU timeline alignment with outage masking (`align_gps_to_imu_timeline`).
+    - utils/sensor_fusion.py: Standalone gyro yaw integration (`yaw_from_gyro_integration`) and a 15-state loosely-coupled IMU/GNSS Error-State Kalman Filter in local ENU with ZUPT support (`run_loosely_coupled_eskf`).
+    - utils/event_detection.py: Hysteresis-based multi-axis driving maneuver detection and vertical shock context enrichment.
+    - utils/feature_extraction.py: Sliding-window feature extraction and event-overlap labeling (`build_ml_dataset` with `run_id`).
+    - utils/validation.py: Applanix ground-truth reference validation (stationary intervals, exact timestamp matching, attitude RMSE/bias, low-rate longitudinal acceleration correlation).
+  * Parameterized column names across `utils/` instead of hardcoding schemas or auto-guessing aliases inside library functions.
+
+- Unified FLU + ENU convention
+  * Standardized IMU inputs, internal processing (Euler kinematics, gravity projection, ESKF), and outputs around right-handed FLU body axes and ENU world coordinates.
+  * Unified both notebooks around a single `IMU_FRAME = "FLU"` setting mapped via `get_frame_to_flu`, skipping matrix multiplications when no rotation is needed (`None`).
+
+- Dataset-specific entry notebooks
+  * ppc_main.ipynb: PPC Tokyo Run 2 pipeline with GPS-week time construction, Applanix reference validation (`reference.csv`), maneuver detection, and windowed ML features.
+  * urbanloco_main.ipynb: UrbanLoco adapter performing ROS timestamp reconstruction (`stamp_sec` + `stamp_nanosec`), `rad/s` -> `deg/s` conversion, accelerometer `x 100.0` scaling, and explicit UrbanLoco column passing before calling `utils/`.
+  * Added turn yaw-rate sanity checks in both notebooks (`reference.csv` on PPC, `ori_x..ori_w` on UrbanLoco) to guard against accidental axis double-flipping.
+
+======================================================================
+2. WHAT IS CURRENTLY LACKING
+======================================================================
+
+Note: `utils/gps_preprocessing.py` and `utils/sensor_fusion.py` already exist in `utils/`. What is missing is extracted real GPS data and end-to-end integration/validation in the notebooks:
+
+- No parsed GPS data is active in either dataset yet
+  * UrbanLoco: Only `imu.csv` is extracted in `UrbanLoco/extracted_csv/`. `UrbanLoco/extract_ros.py` checks `/ublox_node/fix`, whereas `UrbanLoco/metadata.yaml` shows the actual topics are `/ublox_gps_node/fix` (plus `/ublox_gps_node/fix_velocity`, `/ublox_gps_node/navpvt`, `/navsat/fix`, and NovAtel `/novatel_data/inspvax`).
+  * PPC: Raw GNSS is in RINEX format (`rover.obs`, `base.obs`, `base.nav`), not NMEA/CSV, while `gps_preprocessing.py` currently parses NMEA/CSV and `ppc_main.ipynb` does not process raw GNSS yet.
+
+- `sensor_fusion.py` is unverified and not wired into the notebooks
+  * Neither `ppc_main.ipynb` nor `urbanloco_main.ipynb` calls `run_loosely_coupled_eskf` yet, and ESKF outputs have not been validated against PPC `reference.csv` position, velocity, or heading.
+
+- Unverified UrbanLoco horizontal mounting polarity
+  * Without GPS trajectory/velocity alignment, UrbanLoco's horizontal `acc_x`/`acc_y` orientation (`eye(3)` vs 180-degree horizontal rotation `diag([-1, -1, 1])`) and bias/tilt separation are not yet confirmed against vehicle motion.
+
+- Stale notebook outputs and single-run scope
+  * Both notebooks still need to be rerun after the latest `IMU_FRAME` / `get_frame_to_flu` changes, and processed multi-run exports for downstream ML training remain commented out.
+
+======================================================================
+3. ROADMAP THROUGH THE END OF IMU + GPS PREPROCESSING (AND FUSION)
+======================================================================
+
+1. Rerun and verify pure IMU preprocessing
+   - Execute `ppc_main.ipynb` and `urbanloco_main.ipynb` end to end to verify zero errors, positive turn yaw-rate sanity correlations, and refreshed `*_imu_calibration.json` files.
+
+2. Extract and prepare GPS data
+   - UrbanLoco: Update `UrbanLoco/extract_ros.py` to export `/ublox_gps_node/fix` (and optionally `/ublox_gps_node/fix_velocity`, `/navsat/fix`, and `/novatel_data/inspvax` for UrbanLoco ground-truth checks).
+   - PPC: Decide whether to convert PPC RINEX (`rover.obs`) to position CSV/NMEA externally (e.g., via RTKLIB) if raw GNSS + IMU fusion is needed on PPC.
+
+3. Run and tune GPS preprocessing (`utils/gps_preprocessing.py`)
+   - Clean invalid fixes and coordinate jumps (`clean_gps_dataframe`), project to local ENU, derive GPS speed/kinematics (`derive_gps_kinematics`), and align to the IMU timeline (`align_gps_to_imu_timeline`) with outage masks.
+
+4. Verify vehicle-frame horizontal IMU polarity with GPS
+   - Compare UrbanLoco `acc_x`/`acc_y` during pull-offs, braking, and turns against GPS velocity/acceleration and `GPS Yaw Rate` to confirm whether vehicle-frame FLU needs `eye(3)` or a horizontal mounting rotation.
+
+5. Integrate and validate sensor fusion (`utils/sensor_fusion.py`)
+   - Pass unfiltered FLU specific force/angular rates, aligned ENU GPS measurements, and ZUPT stationary masks into `run_loosely_coupled_eskf` (keeping `reference.csv` strictly for evaluation on PPC).
+   - Validate fused speed, ENU trajectory, attitude, and gravity-free linear acceleration, then enable clean CSV exports of the synchronized IMU+GPS dataset.

@@ -185,8 +185,6 @@ NEXT RECOMMENDED MILESTONE
 - Obtain and inspect rover.obs; build a separate GNSS ingestion, quality-control and position/velocity pipeline.
 - Only after both IMU and GNSS streams are independently understood and validated, implement ESKF and evaluate it against reference.csv as held-out ground truth.
 
-END OF SUMMARY
-
 ======================================================================
 VERSION 4 — Shared IMU conventions (ppc_main.ipynb / urbanloco_main.ipynb)
 ======================================================================
@@ -215,3 +213,5 @@ CURRENT NEXT MILESTONE
 - Verify frame assumptions on the recordings, then integrate the unfiltered
   IMU outputs with independently processed GNSS measurements. Keep Applanix
   reference data reserved for calibration and evaluation.
+
+END OF SUMMARY

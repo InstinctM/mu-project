@@ -124,23 +124,7 @@ def estimate_attitude_complementary(acc_x, acc_y, acc_z, gyro_x_dps, gyro_y_dps,
 
     return roll, pitch
 
-def apply_bias_and_gravity_compensation(
-    dataframe,
-    timestamps,
-    acc_columns,
-    gyro_columns,
-    gyro_bias=None,
-    accel_bias=None,
-    accel_to_flu=None,
-    gyro_to_flu=None,
-    alpha=0.0005,
-    time_constant_s=20.0,
-    accel_gate_mps2=0.20,
-    init_slice=None,
-    linear_acc_columns=("Acc X Linear (m/s^2)", "Acc Y Linear (m/s^2)", "Acc Z Linear (m/s^2)"),
-    bias_corrected_acc_columns=None,
-    bias_corrected_gyro_columns=None,
-):
+def apply_bias_and_gravity_compensation(dataframe, timestamps, acc_columns, gyro_columns, gyro_bias=None, accel_bias=None, accel_to_flu=None, gyro_to_flu=None, alpha=0.0005, time_constant_s=20.0, accel_gate_mps2=0.20, init_slice=None, linear_acc_columns=("Acc X Linear (m/s^2)", "Acc Y Linear (m/s^2)", "Acc Z Linear (m/s^2)"), bias_corrected_acc_columns=None, bias_corrected_gyro_columns=None):
     """
     Write FLU specific force and rates, then derive gravity-compensated acceleration.
     """
@@ -153,43 +137,20 @@ def apply_bias_and_gravity_compensation(
     gyro_bias = gyro_bias or {c: 0.0 for c in gyro_columns}
     accel_bias = accel_bias or {c: 0.0 for c in acc_columns}
 
-    acc_bc_cols = (
-        list(bias_corrected_acc_columns)
-        if bias_corrected_acc_columns is not None
-        else list(SPECIFIC_FORCE_COLUMNS)
-    )
-    gyro_bc_cols = (
-        list(bias_corrected_gyro_columns)
-        if bias_corrected_gyro_columns is not None
-        else list(FLU_GYRO_COLUMNS)
-    )
+    acc_bc_cols = (list(bias_corrected_acc_columns) if bias_corrected_acc_columns is not None else list(SPECIFIC_FORCE_COLUMNS))
+    gyro_bc_cols = (list(bias_corrected_gyro_columns) if bias_corrected_gyro_columns is not None else list(FLU_GYRO_COLUMNS))
     if len(acc_bc_cols) != 3 or len(gyro_bc_cols) != 3:
         raise ValueError("bias_corrected_acc_columns and bias_corrected_gyro_columns must each contain 3 column names.")
 
-    # Biases are supplied in native axes. Rotate corrected vectors into FLU.
-    accel_to_flu = np.eye(3) if accel_to_flu is None else accel_to_flu
-    gyro_to_flu = np.eye(3) if gyro_to_flu is None else gyro_to_flu
-    for columns, output_columns, bias, rotation in (
-        (acc_columns, acc_bc_cols, accel_bias, accel_to_flu),
-        (gyro_columns, gyro_bc_cols, gyro_bias, gyro_to_flu),
-    ):
+    # Biases are supplied in native axes. Rotate corrected vectors into FLU only when needed.
+    for columns, output_columns, bias, rotation in ((acc_columns, acc_bc_cols, accel_bias, accel_to_flu), (gyro_columns, gyro_bc_cols, gyro_bias, gyro_to_flu)):
         native = work_df[columns].apply(pd.to_numeric, errors="coerce").to_numpy(float)
         corrected = native - np.array([bias.get(c, 0.0) for c in columns])
-        work_df[output_columns] = rotate_sensor_vectors(corrected, rotation)
+        if rotation is not None:
+            corrected = rotate_sensor_vectors(corrected, rotation)
+        work_df[output_columns] = corrected
 
-    roll_rad, pitch_rad = estimate_attitude_complementary(
-        acc_x=work_df[acc_bc_cols[0]],
-        acc_y=work_df[acc_bc_cols[1]],
-        acc_z=work_df[acc_bc_cols[2]],
-        gyro_x_dps=work_df[gyro_bc_cols[0]],
-        gyro_y_dps=work_df[gyro_bc_cols[1]],
-        gyro_z_dps=work_df[gyro_bc_cols[2]],
-        timestamps=timestamps,
-        alpha=alpha,
-        accel_gate_mps2=accel_gate_mps2,
-        init_slice=init_slice,
-        time_constant_s=time_constant_s,
-    )
+    roll_rad, pitch_rad = estimate_attitude_complementary(acc_x=work_df[acc_bc_cols[0]], acc_y=work_df[acc_bc_cols[1]], acc_z=work_df[acc_bc_cols[2]], gyro_x_dps=work_df[gyro_bc_cols[0]], gyro_y_dps=work_df[gyro_bc_cols[1]], gyro_z_dps=work_df[gyro_bc_cols[2]], timestamps=timestamps, alpha=alpha, accel_gate_mps2=accel_gate_mps2, init_slice=init_slice, time_constant_s=time_constant_s)
 
     gx_proj, gy_proj, gz_proj = gravity_projection_body(roll_rad, pitch_rad, accel_model="FLU")
     work_df["Estimated Roll (deg)"] = np.rad2deg(roll_rad)
@@ -197,14 +158,13 @@ def apply_bias_and_gravity_compensation(
     work_df[linear_acc_columns[0]] = work_df[acc_bc_cols[0]].to_numpy(float) - gx_proj
     work_df[linear_acc_columns[1]] = work_df[acc_bc_cols[1]].to_numpy(float) - gy_proj
     work_df[linear_acc_columns[2]] = work_df[acc_bc_cols[2]].to_numpy(float) - gz_proj
-    work_df["Linear Acc Horizontal Mag (m/s^2)"] = np.hypot(
-        work_df[linear_acc_columns[0]], work_df[linear_acc_columns[1]]
-    )
+    work_df["Linear Acc Horizontal Mag (m/s^2)"] = np.hypot(work_df[linear_acc_columns[0]], work_df[linear_acc_columns[1]])
     return work_df
 
 def scalar_kalman_filter(measurements, timestamps, process_noise_intensity, measurement_variance, initial_estimate=None, initial_variance=None):
     """
-    Apply a causal time-aware scalar random-walk Kalman filter to one channel."""
+    Apply a causal time-aware scalar random-walk Kalman filter to one channel.
+    """
     z = np.asarray(measurements, dtype=float)
     t = np.asarray(timestamps, dtype=float)
 
@@ -260,7 +220,9 @@ def scalar_kalman_filter(measurements, timestamps, process_noise_intensity, meas
     return estimates, gains
 
 def _valid_segments(valid, timestamps):
-    """Yield contiguous finite runs, splitting also at unusually long time gaps."""
+    """
+    Yield contiguous finite runs, splitting also at unusually long time gaps.
+    """
     t = np.asarray(timestamps, dtype=float)
     if len(t) < 2:
         return
@@ -270,7 +232,6 @@ def _valid_segments(valid, timestamps):
     for start, end in zip(edges[:-1], edges[1:]):
         if valid[start]:
             yield slice(start, end)
-
 
 def zero_phase_butterworth_filter(measurements, timestamps, cutoff_hz=5.0, order=4):
     """
@@ -424,14 +385,17 @@ def preprocess_imu_dataframe(
     )
 
     compensated_channels = [*linear_acc_columns, *gyro_bc_cols]
-    # Propagate the native diagonal noise approximation into FLU.
-    ra = np.eye(3) if accel_to_flu is None else np.asarray(accel_to_flu)
-    rg = np.eye(3) if gyro_to_flu is None else np.asarray(gyro_to_flu)
-    acc_cov = ra @ np.diag([measurement_variance_by_channel[c] for c in acc_columns]) @ ra.T
-    gyro_cov = rg @ np.diag([measurement_variance_by_channel[c] for c in gyro_columns]) @ rg.T
+    # Propagate the native diagonal noise approximation into FLU only when rotated.
+    def _flu_variances(columns, rotation):
+        vals = [measurement_variance_by_channel[c] for c in columns]
+        if rotation is None:
+            return vals
+        rot = np.asarray(rotation, dtype=float)
+        return np.diag(rot @ np.diag(vals) @ rot.T)
+
     variance_map = {
-        **dict(zip(linear_acc_columns, np.diag(acc_cov))),
-        **dict(zip(gyro_bc_cols, np.diag(gyro_cov))),
+        **dict(zip(linear_acc_columns, _flu_variances(acc_columns, accel_to_flu))),
+        **dict(zip(gyro_bc_cols, _flu_variances(gyro_columns, gyro_to_flu))),
     }
     if process_noise_intensity_by_channel is None:
         q_map = {

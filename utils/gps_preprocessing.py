@@ -128,12 +128,8 @@ def parse_nmea_sentences(source) -> pd.DataFrame:
         unix_time = np.nan
         date_str = r.get("date_str", "")
         if len(date_str) == 6 and date_str.isdigit():
-            dt = datetime(
-                2000 + int(date_str[4:6]), int(date_str[2:4]), int(date_str[0:2]),
-                hh, mm, int(ss), int(round((ss % 1.0) * 1e6)), tzinfo=timezone.utc,
-            )
+            dt = datetime(2000 + int(date_str[4:6]), int(date_str[2:4]), int(date_str[0:2]), hh, mm, int(ss), int(round((ss % 1.0) * 1e6)), tzinfo=timezone.utc)
             unix_time = dt.timestamp()
-
         merged.append({
             "UTC Time (s)": utc_tod,
             "Unix Time (s)": unix_time,

@@ -5,6 +5,12 @@ import pandas as pd
 
 GRAVITY_MPS2 = 9.80665
 
+# Mutliply by (1, -1, -1) to transform FLU <==> FRD
+FRAME_TO_FLU = {
+    "FLU": None,
+    "FRD": np.diag([1.0, -1.0, -1.0]),
+}
+
 def estimate_stationary_statistics(signal, start_index, end_index):
     """
     Estimate stationary mean, sample variance, and std from a stationary segment.
@@ -147,27 +153,46 @@ def compare_stationary_accel_sign_models(measured_acceleration, reference_roll_d
         bias_by_model[model] = bias
     return pd.DataFrame(rows).sort_values("raw_residual_rms_mps2"), bias_by_model
 
-def calibration_metadata(acc_columns, gyro_columns, accel_bias, gyro_bias, variances,
-                         accel_to_flu, gyro_to_flu, settings):
-    """Record native calibration and its FLU representation (gyro in deg/s)."""
+def get_frame_to_flu(frame="FLU"):
+    """
+    Return rotation matrix mapping native sensor axes to FLU, or None if already FLU.
+    """
+    key = str(frame).upper()
+    if key not in FRAME_TO_FLU:
+        raise ValueError(f"Unsupported IMU frame '{frame}'.")
+    rot = FRAME_TO_FLU[key]
+    return None if rot is None else rot.copy()
+
+def calibration_metadata(acc_columns, gyro_columns, accel_bias, gyro_bias, variances, accel_to_flu, gyro_to_flu, settings):
+    """
+    Record native calibration and its FLU representation (gyro in deg/s).
+    """
     result = {
         "body_frame": "FLU", "navigation_frame": "ENU", "time_unit": "s",
         "accel_unit": "m/s^2", "gyro_unit": "deg/s",
         "fusion_acceleration": "calibrated specific force, gravity retained",
         "settings": settings,
     }
-    for name, columns, bias, rotation in (
-        ("accelerometer", acc_columns, accel_bias, accel_to_flu),
-        ("gyroscope", gyro_columns, gyro_bias, gyro_to_flu),
-    ):
-        rotation = np.asarray(rotation, dtype=float)
+
+    for name, columns, bias, rotation in (("accelerometer", acc_columns, accel_bias, accel_to_flu), ("gyroscope", gyro_columns, gyro_bias, gyro_to_flu)):
         native_bias = np.array([bias.get(c, 0.0) for c in columns])
         covariance = np.diag([variances[c] for c in columns])
+
+        if rotation is None:
+            rot_list = np.eye(3).tolist()
+            flu_bias = native_bias
+            flu_cov = covariance
+        else:
+            rot_arr = np.asarray(rotation, dtype=float)
+            rot_list = rot_arr.tolist()
+            flu_bias = rot_arr @ native_bias
+            flu_cov = rot_arr @ covariance @ rot_arr.T
+
         result[name] = {
             "native_columns": list(columns),
-            "native_to_flu": rotation.tolist(),
+            "native_to_flu": rot_list,
             "native_bias": native_bias.tolist(),
-            "flu_bias": (rotation @ native_bias).tolist(),
-            "flu_stationary_covariance_proxy": (rotation @ covariance @ rotation.T).tolist(),
+            "flu_bias": flu_bias.tolist(),
+            "flu_stationary_covariance_proxy": flu_cov.tolist(),
         }
     return result
