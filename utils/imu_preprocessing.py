@@ -270,7 +270,6 @@ def zero_phase_butterworth_filter(measurements, timestamps, cutoff_hz=5.0, order
             filtered[segment] = sosfiltfilt(sos, z[segment], padlen=padlen)
     return filtered
 
-
 def apply_filters_to_imu(dataframe, timestamps, channels, process_noise_intensity, measurement_variance, butter_cutoff_hz=5.0, butter_order=4, time_column=None):
     """
     Apply calibrated scalar Kalman and zero-phase Butterworth filters to IMU channels.
@@ -341,7 +340,6 @@ def calculate_signal_derivative(signal, timestamps, method="savgol", window_seco
         else:
             deriv[segment] = savgol_filter(part, window_length=win, polyorder=polyorder, deriv=1, delta=median_dt)
     return deriv
-
 
 def preprocess_imu_dataframe(
     dataframe,

@@ -5,10 +5,11 @@ import pandas as pd
 
 GRAVITY_MPS2 = 9.80665
 
-# Mutliply by (1, -1, -1) to transform FLU <==> FRD
+# Map native sensor frame to right-handed FLU (X: Forward, Y: Left, Z: Up)
 FRAME_TO_FLU = {
     "FLU": None,
-    "FRD": np.diag([1.0, -1.0, -1.0]),
+    "FRD": np.diag([1.0, -1.0, -1.0]), # Front, Right, Up
+    "BRU": np.diag([-1.0, -1.0, 1.0]), # Backwards, Right, Up
 }
 
 def estimate_stationary_statistics(signal, start_index, end_index):

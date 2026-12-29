@@ -182,3 +182,49 @@ def evaluate_linear_accel_against_reference(
         plt.show()
 
     return {"ax_correlation": corr, "ax_rmse_mps2": rmse, "n_compare_samples": int(valid.sum())}
+
+
+def evaluate_kinematic_cross_validation(
+    imu_ax_linear,
+    imu_ay_linear,
+    imu_gyro_z_dps,
+    imu_time,
+    ref_time,
+    ref_ax_mps2,
+    ref_ay_flu_mps2,
+    ref_yaw_rate_ccw_dps,
+    eval_mask=None,
+    compare_cutoff_hz=1.0,
+):
+    """Compare bandwidth-matched FLU IMU kinematics against GPS/reference on common epochs."""
+    imu_t = np.asarray(imu_time, dtype=float)
+    r_t = np.asarray(ref_time, dtype=float)
+    base_mask = (r_t >= imu_t[0]) & (r_t <= imu_t[-1])
+    if eval_mask is not None:
+        base_mask &= np.asarray(eval_mask, dtype=bool)
+
+    channels = (
+        ("Longitudinal Acc (X vs dV/dt)", "m/s^2", imu_ax_linear, ref_ax_mps2),
+        ("Lateral FLU Acc (Y vs -v*w)", "m/s^2", imu_ay_linear, ref_ay_flu_mps2),
+        ("Yaw Rate ENU (Gyro Z vs -dHeading/dt)", "deg/s", imu_gyro_z_dps, ref_yaw_rate_ccw_dps),
+    )
+
+    rows = []
+    for label, units, imu_sig, ref_sig in channels:
+        imu_lpf = zero_phase_butterworth_filter(imu_sig, imu_t, cutoff_hz=compare_cutoff_hz, order=4)
+        imu_at_ref = np.interp(r_t, imu_t, imu_lpf)
+        ref_vals = np.asarray(ref_sig, dtype=float)
+        valid = base_mask & np.isfinite(imu_at_ref) & np.isfinite(ref_vals)
+        if valid.sum() > 10:
+            r_val = float(np.corrcoef(imu_at_ref[valid], ref_vals[valid])[0, 1])
+            rmse_val = float(np.sqrt(np.mean((imu_at_ref[valid] - ref_vals[valid]) ** 2)))
+        else:
+            r_val, rmse_val = np.nan, np.nan
+        rows.append({
+            "metric": label,
+            "units": units,
+            "r": r_val,
+            "rmse": rmse_val,
+            "n_samples": int(valid.sum()),
+        })
+    return pd.DataFrame(rows)

@@ -52,7 +52,7 @@ Note: `utils/gps_preprocessing.py` and `utils/sensor_fusion.py` already exist in
 ======================================================================
 
 1. Rerun and verify pure IMU preprocessing
-   - Execute `ppc_main.ipynb` and `urbanloco_main.ipynb` end to end to verify zero errors, positive turn yaw-rate sanity correlations, and refreshed `*_imu_calibration.json` files.
+   - Execute `ppc_main.ipynb` and `urbanloco_main.ipynb` end to end to verify zero errors, positive turn yaw-rate sanity correlations.
 
 2. Extract and prepare GPS data
    - UrbanLoco: Update `UrbanLoco/extract_ros.py` to export `/ublox_gps_node/fix` (and optionally `/ublox_gps_node/fix_velocity`, `/navsat/fix`, and `/novatel_data/inspvax` for UrbanLoco ground-truth checks).

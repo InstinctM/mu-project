@@ -181,7 +181,7 @@ def geodetic_to_enu(lat_deg, lon_deg, alt_m, ref_lat_deg, ref_lon_deg, ref_alt_m
     rot = np.array([[-slon, clon, 0.0], [-slat * clon, -slat * slon, clat], [clat * clon, clat * slon, slat]])
     return diff @ rot.T
 
-def clean_gps_dataframe(gps_df, time_column, lat_col="Latitude (deg)", lon_col="Longitude (deg)", alt_col="Altitude (m)", fix_quality_col="Fix Quality", min_fix_quality=1, hdop_col="HDOP", satellites_col="Satellites", max_hdop=5.0, min_satellites=4, max_speed_mps=60.0):
+def clean_gps_dataframe(gps_df, time_column, lat_col="Latitude (deg)", lon_col="Longitude (deg)", alt_col="Altitude (m)", fix_quality_col="Fix Quality", min_fix_quality=1, hdop_col="HDOP", satellites_col="Satellites", max_hdop=5.0, min_satellites=4, max_speed_mps=60.0, ref_origin=None):
     """
     Flag invalid fixes, HDOP/satellite failures, non-increasing times, and position jumps.
     """
@@ -204,7 +204,13 @@ def clean_gps_dataframe(gps_df, time_column, lat_col="Latitude (deg)", lon_col="
     # Check implied horizontal speed for gross coordinate jumps
     if np.any(valid):
         first_valid = int(np.flatnonzero(valid)[0])
-        enu = geodetic_to_enu(np.where(valid, lat, lat[first_valid]), np.where(valid, lon, lon[first_valid]), np.where(np.isfinite(alt), alt, 0.0), lat[first_valid], lon[first_valid], alt[first_valid] if np.isfinite(alt[first_valid]) else 0.0)
+        if ref_origin is None:
+            ref_lat = lat[first_valid]
+            ref_lon = lon[first_valid]
+            ref_alt = alt[first_valid] if np.isfinite(alt[first_valid]) else 0.0
+        else:
+            ref_lat, ref_lon, ref_alt = [float(v) for v in ref_origin]
+        enu = geodetic_to_enu(np.where(valid, lat, ref_lat), np.where(valid, lon, ref_lon), np.where(np.isfinite(alt), alt, 0.0), ref_lat, ref_lon, ref_alt)
         out["East (m)"] = np.where(valid, enu[:, 0], np.nan)
         out["North (m)"] = np.where(valid, enu[:, 1], np.nan)
         out["Up (m)"] = np.where(valid & np.isfinite(alt), enu[:, 2], np.nan)
@@ -226,7 +232,7 @@ def clean_gps_dataframe(gps_df, time_column, lat_col="Latitude (deg)", lon_col="
     out["GPS Valid"] = valid
     return out
 
-def derive_gps_kinematics(gps_df, time_column, speed_col="Speed (m/s)", heading_col="Heading (deg)", east_col="East (m)", north_col="North (m)", valid_col="GPS Valid"):
+def derive_gps_kinematics(gps_df, time_column, speed_col="Speed (m/s)", heading_col="Heading (deg)", east_col="East (m)", north_col="North (m)", valid_col="GPS Valid", ve_col=None, vn_col=None, min_heading_speed_mps=1.0):
     """
     Compute GPS horizontal speed, longitudinal accel, yaw rate, and centripetal accel.
     """
@@ -234,8 +240,15 @@ def derive_gps_kinematics(gps_df, time_column, speed_col="Speed (m/s)", heading_
     t = pd.to_numeric(out[time_column], errors="coerce").to_numpy(float)
     valid = out[valid_col].to_numpy(bool) if (valid_col and valid_col in out.columns) else np.isfinite(t)
 
+    has_vel_vec = bool(ve_col and vn_col and ve_col in out.columns and vn_col in out.columns)
+    if has_vel_vec:
+        ve_vec = pd.to_numeric(out[ve_col], errors="coerce").to_numpy(float)
+        vn_vec = pd.to_numeric(out[vn_col], errors="coerce").to_numpy(float)
+
     if speed_col and speed_col in out.columns and out[speed_col].notna().any():
         speed = pd.to_numeric(out[speed_col], errors="coerce").to_numpy(float)
+    elif has_vel_vec and np.any(np.isfinite(ve_vec) & np.isfinite(vn_vec)):
+        speed = np.hypot(ve_vec, vn_vec)
     elif east_col in out.columns and north_col in out.columns:
         east = pd.to_numeric(out[east_col], errors="coerce").to_numpy(float)
         north = pd.to_numeric(out[north_col], errors="coerce").to_numpy(float)
@@ -246,7 +259,7 @@ def derive_gps_kinematics(gps_df, time_column, speed_col="Speed (m/s)", heading_
             vn = np.gradient(north[valid_pos], t[valid_pos])
             speed[valid_pos] = np.hypot(ve, vn)
     else:
-        raise KeyError("Provide Speed column or East/North ENU columns to derive GPS kinematics.")
+        raise KeyError("Provide Speed column, EN velocity columns, or East/North ENU columns to derive GPS kinematics.")
 
     speed = np.where(valid, speed, np.nan)
     out["GPS Speed (m/s)"] = speed
@@ -256,8 +269,20 @@ def derive_gps_kinematics(gps_df, time_column, speed_col="Speed (m/s)", heading_
         gps_acc[valid_spd] = np.gradient(speed[valid_spd], t[valid_spd])
     out["GPS Longitudinal Acc (m/s^2)"] = gps_acc
 
-    if heading_col in out.columns and out[heading_col].notna().any():
-        heading_rad = np.deg2rad(pd.to_numeric(out[heading_col], errors="coerce").to_numpy(float))
+    if heading_col and heading_col in out.columns and out[heading_col].notna().any():
+        heading_deg = pd.to_numeric(out[heading_col], errors="coerce").to_numpy(float)
+    elif has_vel_vec:
+        heading_deg = np.where(
+            valid & np.isfinite(ve_vec) & np.isfinite(vn_vec) & (speed >= min_heading_speed_mps),
+            np.rad2deg(np.arctan2(ve_vec, vn_vec)) % 360.0,
+            np.nan,
+        )
+        out["GPS Course Heading (deg)"] = heading_deg
+    else:
+        heading_deg = None
+
+    if heading_deg is not None:
+        heading_rad = np.deg2rad(heading_deg)
         valid_h = valid & np.isfinite(heading_rad)
         unwrapped = np.full_like(heading_rad, np.nan)
         if np.any(valid_h):
@@ -303,3 +328,32 @@ def align_gps_to_imu_timeline(gps_df, gps_time_column, imu_timestamps, columns, 
         aligned[col] = interp
 
     return aligned
+
+
+def match_gps_epochs_to_imu(imu_timestamps, gps_df, gps_time_column, columns, max_tolerance_seconds=0.05, valid_col="GPS Valid"):
+    """Map discrete GPS epochs to nearest IMU sample indices for ESKF measurement updates."""
+    imu_t = np.asarray(imu_timestamps, dtype=float)
+    gps_t = pd.to_numeric(gps_df[gps_time_column], errors="coerce").to_numpy(float)
+    valid = np.isfinite(gps_t)
+    if valid_col and valid_col in gps_df.columns:
+        valid &= gps_df[valid_col].to_numpy(bool)
+
+    update_mask = np.zeros(len(imu_t), dtype=bool)
+    aligned = np.full((len(imu_t), len(columns)), np.nan, dtype=float)
+    if not np.any(valid) or len(imu_t) == 0:
+        return update_mask, aligned
+
+    values = gps_df[list(columns)].apply(pd.to_numeric, errors="coerce").to_numpy(float)
+    best_dt = np.full(len(imu_t), np.inf, dtype=float)
+    for row_idx in np.flatnonzero(valid):
+        t_g = gps_t[row_idx]
+        pos = int(np.searchsorted(imu_t, t_g))
+        candidates = [c for c in (pos - 1, pos) if 0 <= c < len(imu_t)]
+        nearest = min(candidates, key=lambda idx: abs(imu_t[idx] - t_g))
+        err = abs(imu_t[nearest] - t_g)
+        if err <= max_tolerance_seconds and err < best_dt[nearest]:
+            best_dt[nearest] = err
+            update_mask[nearest] = True
+            aligned[nearest] = values[row_idx]
+
+    return update_mask, aligned
