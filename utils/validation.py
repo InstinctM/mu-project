@@ -174,7 +174,7 @@ def evaluate_linear_accel_against_reference(
         plt.plot(ref_time, ref_ax_long, label="Reference longitudinal acceleration (smoothed ENU)", linewidth=1.0)
         plt.plot(ref_time, imu_ax_at_ref, label=f"IMU Acc X Linear ({compare_cutoff_hz:g} Hz LPF)", linewidth=1.0, alpha=0.85)
         plt.xlabel("Continuous GPS time (s)")
-        plt.ylabel("Longitudinal acceleration (m/s²)")
+        plt.ylabel("Longitudinal acceleration (m/sÃ‚Â²)")
         plt.title("Low-rate longitudinal acceleration validation diagnostic")
         plt.legend()
         plt.grid(alpha=0.25)
@@ -196,7 +196,10 @@ def evaluate_kinematic_cross_validation(
     eval_mask=None,
     compare_cutoff_hz=1.0,
 ):
-    """Compare bandwidth-matched FLU IMU kinematics against GPS/reference on common epochs."""
+    """Compare 1 Hz filtered IMU kinematics at valid reference epochs.
+
+    Reference smoothing is the caller's responsibility. Counts are per channel.
+    """
     imu_t = np.asarray(imu_time, dtype=float)
     r_t = np.asarray(ref_time, dtype=float)
     base_mask = (r_t >= imu_t[0]) & (r_t <= imu_t[-1])
@@ -225,6 +228,79 @@ def evaluate_kinematic_cross_validation(
             "units": units,
             "r": r_val,
             "rmse": rmse_val,
+            "bias": float(np.mean(imu_at_ref[valid] - ref_vals[valid])) if valid.any() else np.nan,
+            "p95_abs": float(np.percentile(abs(imu_at_ref[valid] - ref_vals[valid]), 95)) if valid.any() else np.nan,
             "n_samples": int(valid.sum()),
+            "n_in_overlap": int(base_mask.sum()),
         })
+    return pd.DataFrame(rows)
+def gps_quality_summary(gps_df, time_column):
+    """Summarize fix availability and gaps between valid fixes."""
+    t = pd.to_numeric(gps_df[time_column], errors="coerce").to_numpy(float)
+    valid = gps_df["GPS Valid"].fillna(False).to_numpy(bool) & np.isfinite(t)
+    gaps = np.diff(t[valid])
+    return pd.Series({
+        "epochs": len(t), "valid_epochs": int(valid.sum()),
+        "valid_fraction": float(valid.mean()) if len(t) else np.nan,
+        "median_valid_interval_s": float(np.median(gaps)) if len(gaps) else np.nan,
+        "max_valid_gap_s": float(np.max(gaps)) if len(gaps) else np.nan,
+    })
+
+
+def evaluate_gps_against_reference(gps_df, gps_time_column, reference_df, reference_time,
+                                   max_gap_seconds=1.0, min_heading_speed_mps=1.0):
+    """Compare common ENU columns at reference epochs; origins and clocks must match.
+
+    Optional velocity and course columns are compared only when present.
+    Reference independence must be established separately.
+    """
+    from .gps_preprocessing import align_gps_to_imu_timeline
+
+    ref_t = np.asarray(reference_time, dtype=float)
+    pairs = [(c, c) for c in ("East (m)", "North (m)", "Up (m)",
+                              "GPS East Vel (m/s)", "GPS North Vel (m/s)",
+                              "GPS Up Vel (m/s)") if c in gps_df and c in reference_df]
+    if "GPS Course Heading (deg)" in gps_df and "GPS Course Heading (deg)" in reference_df:
+        pairs.append(("GPS Course Heading (deg)", "GPS Course Heading (deg)"))
+    if not pairs:
+        raise ValueError("No common ENU position, velocity or course columns.")
+    # Interpolate course on the unit circle to avoid a false 180-degree value
+    # when the course crosses north.
+    source = gps_df.copy()
+    columns = [p[0] for p in pairs if "Heading" not in p[0]]
+    if any("Heading" in p[0] for p in pairs):
+        angle = np.deg2rad(pd.to_numeric(source["GPS Course Heading (deg)"], errors="coerce"))
+        source["_course_sin"], source["_course_cos"] = np.sin(angle), np.cos(angle)
+        columns += ["_course_sin", "_course_cos"]
+    aligned = align_gps_to_imu_timeline(source, gps_time_column, ref_t, columns, max_gap_seconds)
+    if "_course_sin" in aligned:
+        aligned["GPS Course Heading (deg)"] = np.rad2deg(
+            np.arctan2(aligned["_course_sin"], aligned["_course_cos"])) % 360
+    rows = []
+    errors = {}
+    for col, ref_col in pairs:
+        err = aligned[col].to_numpy(float) - pd.to_numeric(reference_df[ref_col], errors="coerce").to_numpy(float)
+        if "Heading" in col:
+            err = (err + 180) % 360 - 180
+            if "GPS Speed (m/s)" in reference_df and "GPS Speed (m/s)" in gps_df:
+                speed_aligned = align_gps_to_imu_timeline(
+                    gps_df, gps_time_column, ref_t, ["GPS Speed (m/s)"], max_gap_seconds)
+                ref_speed = pd.to_numeric(reference_df["GPS Speed (m/s)"], errors="coerce").to_numpy(float)
+                gps_speed = speed_aligned["GPS Speed (m/s)"].to_numpy(float)
+                err[~np.isfinite(ref_speed) | ~np.isfinite(gps_speed)
+                    | (ref_speed < min_heading_speed_mps) | (gps_speed < min_heading_speed_mps)] = np.nan
+            else:
+                err[:] = np.nan  # course is undefined without a speed check
+        errors[col] = err
+        finite = err[np.isfinite(err)]
+        rows.append({"metric": col, "n": len(finite),
+                     "bias": float(np.mean(finite)) if len(finite) else np.nan,
+                     "rmse": float(np.sqrt(np.mean(finite ** 2))) if len(finite) else np.nan,
+                     "p95_abs": float(np.percentile(abs(finite), 95)) if len(finite) else np.nan})
+    if "East (m)" in errors and "North (m)" in errors:
+        horizontal = np.hypot(errors["East (m)"], errors["North (m)"])
+        h = horizontal[np.isfinite(horizontal)]
+        rows.append({"metric": "Horizontal position (m)", "n": len(h), "bias": np.nan,
+                     "rmse": float(np.sqrt(np.mean(h ** 2))) if len(h) else np.nan,
+                     "p95_abs": float(np.percentile(h, 95)) if len(h) else np.nan})
     return pd.DataFrame(rows)

@@ -9,7 +9,9 @@ from .imu_calibration import GRAVITY_MPS2
 
 
 def _skew(v):
-    """Return 3x3 skew-symmetric matrix [v]_x."""
+    """
+    Return 3x3 skew-symmetric matrix [v]_x.
+    """
     x, y, z = v
     return np.array([
         [0.0, -z, y],
@@ -17,9 +19,10 @@ def _skew(v):
         [-y, x, 0.0],
     ], dtype=float)
 
-
 def _rotvec_to_matrix(rotvec):
-    """Exponential map SO(3) from small rotation vector (3,) to 3x3 rotation matrix."""
+    """
+    Exponential map SO(3) from small rotation vector (3,) to 3x3 rotation matrix.
+    """
     angle = float(np.linalg.norm(rotvec))
     if angle < 1e-12:
         return np.eye(3) + _skew(rotvec)
@@ -27,9 +30,9 @@ def _rotvec_to_matrix(rotvec):
     k = _skew(axis)
     return np.eye(3) + np.sin(angle) * k + (1.0 - np.cos(angle)) * (k @ k)
 
-
 def _euler_to_r_nb_enu(roll_rad, pitch_rad, heading_cw_north_rad):
-    """Build body-to-ENU rotation matrix R_nb for a right-handed FLU body frame.
+    """
+    Build body-to-ENU rotation matrix R_nb for a right-handed FLU body frame.
 
     At heading=0 (North), body +X points North ([0, 1, 0]) and +Y points West ([-1, 0, 0]).
     """
@@ -43,9 +46,10 @@ def _euler_to_r_nb_enu(roll_rad, pitch_rad, heading_cw_north_rad):
     rx = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]])
     return rz @ ry @ rx
 
-
 def _r_nb_enu_to_euler_deg(r_nb):
-    """Extract (roll_deg, pitch_deg, heading_cw_north_deg) from FLU-to-ENU matrix R_nb."""
+    """
+    Extract (roll_deg, pitch_deg, heading_cw_north_deg) from FLU-to-ENU matrix R_nb.
+    """
     pitch = np.arcsin(np.clip(r_nb[2, 0], -1.0, 1.0))
     roll = np.arctan2(r_nb[2, 1], r_nb[2, 2])
     psi_enu = np.arctan2(r_nb[1, 0], r_nb[0, 0])
@@ -54,7 +58,9 @@ def _r_nb_enu_to_euler_deg(r_nb):
 
 
 def yaw_from_gyro_integration(yaw_rate_dps, timestamps, initial_heading_deg=0.0, gyro_sign=-1.0):
-    """Integrate bias-corrected yaw rate into wrapped CW-from-North heading [0, 360)."""
+    """
+    Integrate bias-corrected yaw rate into wrapped CW-from-North heading [0, 360).
+    """
     wz = np.asarray(yaw_rate_dps, dtype=float)
     t = np.asarray(timestamps, dtype=float)
     heading = np.full_like(t, np.nan, dtype=float)
@@ -87,11 +93,19 @@ def run_loosely_coupled_eskf(
     gps_vel_std_mps=0.25,
     zupt_vel_std_mps=0.03,
     gravity=GRAVITY_MPS2,
+    gps_pos_cov_enu=None,
+    gps_vel_cov_enu=None,
+    accel_noise_density=None,
+    gyro_noise_density_dps=None,
 ):
-    """Run a 15-state loosely-coupled IMU/GNSS Error-State Kalman Filter in local ENU.
+    """
+    Run a 15-state loosely-coupled IMU/GNSS Error-State Kalman Filter in local ENU.
 
     Error state: [dp(3), dv(3), dtheta(3), dba(3), dbg(3)].
     Assumes right-handed FLU specific-force/gyro body axes (matching PPC FLU).
+    Noise densities are continuous-time amplitudes per sqrt(Hz); legacy
+    accel_noise_std and gyro_noise_std_dps have the same continuous-time
+    interpretation. Optional GNSS covariances are (N, 3, 3) in ENU.
     Never pass reference.csv as gps_pos_enu/gps_vel_enu when evaluating against reference.csv.
     """
     t = np.asarray(imu_timestamps, dtype=float)
@@ -100,6 +114,14 @@ def run_loosely_coupled_eskf(
     n = len(t)
     if acc.shape != (n, 3) or gyro.shape != (n, 3):
         raise ValueError("acc_body_mps2 and gyro_body_dps must have shape (N, 3).")
+
+    if n < 2 or not np.all(np.isfinite(t)) or np.any(np.diff(t) <= 0):
+        raise ValueError("IMU timestamps must be finite and strictly increasing.")
+    if not np.all(np.isfinite(acc)) or not np.all(np.isfinite(gyro)):
+        raise ValueError("Missing IMU samples require a new fusion segment.")
+    for cov in (gps_pos_cov_enu, gps_vel_cov_enu):
+        if cov is not None and np.shape(cov) != (n, 3, 3):
+            raise ValueError("GNSS covariance must have shape (N, 3, 3).")
 
     g_enu = np.array([0.0, 0.0, -gravity], dtype=float)
     p = np.asarray(init_pos_enu, dtype=float).copy()
@@ -116,8 +138,8 @@ def run_loosely_coupled_eskf(
         1e-4, 1e-4, 1e-4,
     ])
 
-    sigma_a = float(accel_noise_std)
-    sigma_g = float(np.deg2rad(gyro_noise_std_dps))
+    sigma_a = float(accel_noise_std if accel_noise_density is None else accel_noise_density)
+    sigma_g = float(np.deg2rad(gyro_noise_std_dps if gyro_noise_density_dps is None else gyro_noise_density_dps))
     sigma_ba = float(accel_bias_rw_std)
     sigma_bg = float(np.deg2rad(gyro_bias_rw_std_dps))
 
@@ -139,10 +161,14 @@ def run_loosely_coupled_eskf(
     ba_out = np.zeros((n, 3), dtype=float)
     bg_out = np.zeros((n, 3), dtype=float)
 
+    pos_nis = np.full(n, np.nan)
+    vel_nis = np.full(n, np.nan)
+
     def _apply_measurement(z_err, H, R_meas):
         nonlocal p, v, r_nb, ba, bg, P
         S = H @ P @ H.T + R_meas
         K = np.linalg.solve(S.T, (P @ H.T).T).T
+        nis = float(z_err @ np.linalg.solve(S, z_err))
         dx = K @ z_err
         I_KH = np.eye(15) - K @ H
         P = I_KH @ P @ I_KH.T + K @ R_meas @ K.T
@@ -153,6 +179,19 @@ def run_loosely_coupled_eskf(
         r_nb = r_nb @ _rotvec_to_matrix(dx[6:9])
         ba += dx[9:12]
         bg += dx[12:15]
+        return nis
+
+    def _update_gps(measurement, estimate, state_start, covariance, default_std):
+        axes = np.flatnonzero(np.isfinite(measurement))
+        if not len(axes):
+            return np.nan
+        R = np.eye(3) * default_std ** 2 if covariance is None else np.asarray(covariance, dtype=float)
+        R = R[np.ix_(axes, axes)]
+        if not np.all(np.isfinite(R)) or not np.allclose(R, R.T) or np.min(np.linalg.eigvalsh(R)) <= 0:
+            R = np.eye(len(axes)) * default_std ** 2
+        H = np.zeros((len(axes), 15))
+        H[np.arange(len(axes)), state_start + axes] = 1.0
+        return _apply_measurement(np.asarray(measurement)[axes] - estimate[axes], H, R)
 
     for k in range(n):
         if k > 0 and np.all(np.isfinite(acc[k])) and np.all(np.isfinite(gyro[k])):
@@ -181,14 +220,12 @@ def run_loosely_coupled_eskf(
 
         # Measurement updates
         if gps_update_mask is not None and gps_update_mask[k]:
-            if gps_pos_enu is not None and np.all(np.isfinite(gps_pos_enu[k])):
-                H_p = np.zeros((3, 15), dtype=float)
-                H_p[:, 0:3] = np.eye(3)
-                _apply_measurement(gps_pos_enu[k] - p, H_p, (gps_pos_std_m ** 2) * np.eye(3))
-            if gps_vel_enu is not None and np.all(np.isfinite(gps_vel_enu[k])):
-                H_v = np.zeros((3, 15), dtype=float)
-                H_v[:, 3:6] = np.eye(3)
-                _apply_measurement(gps_vel_enu[k] - v, H_v, (gps_vel_std_mps ** 2) * np.eye(3))
+            if gps_pos_enu is not None:
+                cov = gps_pos_cov_enu[k] if gps_pos_cov_enu is not None else None
+                pos_nis[k] = _update_gps(gps_pos_enu[k], p, 0, cov, gps_pos_std_m)
+            if gps_vel_enu is not None:
+                cov = gps_vel_cov_enu[k] if gps_vel_cov_enu is not None else None
+                vel_nis[k] = _update_gps(gps_vel_enu[k], v, 3, cov, gps_vel_std_mps)
 
         if zupt_mask is not None and zupt_mask[k]:
             H_z = np.zeros((3, 15), dtype=float)
@@ -208,6 +245,8 @@ def run_loosely_coupled_eskf(
 
     return pd.DataFrame({
         "Continuous GPS Time (s)": t,
+        "GPS Position NIS": pos_nis,
+        "GPS Velocity NIS": vel_nis,
         "Fused East (m)": pos_out[:, 0],
         "Fused North (m)": pos_out[:, 1],
         "Fused Up (m)": pos_out[:, 2],
